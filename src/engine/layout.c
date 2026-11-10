@@ -50,6 +50,7 @@ typedef struct {
 
     BoxDecor   decors[16];
     int        decor_depth;
+    bool       after_list_marker;
 } LayoutCtx;
 
 static int utf8_display_width(const char *s, size_t len) {
@@ -209,6 +210,7 @@ static void align_finished_line(LayoutCtx *ctx, int line_idx) {
 }
 
 static void newline(LayoutCtx *ctx) {
+    ctx->after_list_marker = false;
     if (!ctx->at_line_start) {
         align_finished_line(ctx, ctx->cur_line);
         ctx->cur_line++;
@@ -235,6 +237,7 @@ static void flush_pending_blanks(LayoutCtx *ctx) {
 }
 
 static void start_content_on_line(LayoutCtx *ctx) {
+    ctx->after_list_marker = false;
     flush_pending_blanks(ctx);
     if (ctx->at_line_start) {
         stamp_line_decors(ctx, ctx->cur_line);
@@ -351,6 +354,7 @@ static void emit_inline_text(LayoutCtx *ctx, const char *text, size_t len,
 static bool node_has_click_handler(const DomNode *n) {
     if (!n || n->type != DOM_NODE_ELEMENT) return false;
     if (dom_has_attr(n, "onclick")) return true;
+    if (n->tag == TAG_LABEL && dom_has_attr(n, "for")) return true;
     for (const DomListener *ls = n->listeners; ls; ls = ls->next) {
         if (strcmp(ls->type, "click") == 0) return true;
     }
@@ -412,10 +416,141 @@ static void draw_horiz_border(LayoutCtx *ctx, int left_col, int right_col,
 
 static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int list_ord);
 
+static bool node_box_hidden(const DomNode *n) {
+    if (!n || n->type != DOM_NODE_ELEMENT) return false;
+    const CssStyle *st = &n->style;
+    if (st->display == CSS_DISP_NONE) return true;
+    if (st->zero_height && st->overflow_hidden) return true;
+    if (st->opacity_zero && (st->position == 1 || st->position == 2) && n->tag != TAG_SELECT) return true;
+    if (css_style_is_sr_hidden(st)) return true;
+    return false;
+}
+
+static bool subtree_has_visible_element(const DomNode *n) {
+    if (!n || n->type != DOM_NODE_ELEMENT) return false;
+    if (node_box_hidden(n)) return false;
+    if (!n->style.visibility_hidden) return true;
+    for (const DomNode *ch = n->first_child; ch; ch = ch->next_sibling) {
+        if (subtree_has_visible_element(ch)) return true;
+    }
+    return false;
+}
+
+static void normalize_inline_label(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw) return;
+    size_t r = 0, w = 0;
+    while (raw[r] && tb_isspace(raw[r])) r++;
+    while (raw[r] && w + 1 < cap) {
+        if (tb_isspace(raw[r])) {
+            while (raw[r] && tb_isspace(raw[r])) r++;
+            if (raw[r] && w + 1 < cap) out[w++] = ' ';
+        } else {
+            out[w++] = raw[r++];
+        }
+    }
+    out[w] = '\0';
+}
+
+static void collect_strictly_visible_text(const DomNode *n, bool is_root, TbBuf *b) {
+    if (!n || n->type == DOM_NODE_COMMENT) return;
+    if (n->type == DOM_NODE_TEXT) {
+        if (n->parent && n->parent->style.visibility_hidden) return;
+        if (n->text) tb_buf_append_cstr(b, n->text);
+        return;
+    }
+    if (n->type == DOM_NODE_ELEMENT && !is_root && node_box_hidden(n)) return;
+    for (const DomNode *ch = n->first_child; ch; ch = ch->next_sibling) {
+        collect_strictly_visible_text(ch, false, b);
+    }
+}
+
+static bool get_button_label(const DomNode *n, char *out, size_t cap) {
+    out[0] = '\0';
+    /* Prefer visually unclipped text so icon+text buttons omit .sr-only icon labels */
+    TbBuf vis;
+    tb_buf_init(&vis);
+    collect_strictly_visible_text(n, true, &vis);
+    if (vis.data) normalize_inline_label(vis.data, out, cap);
+    tb_buf_free(&vis);
+
+    /* Fall back to innerText for icon-only buttons whose label lives in .sr-only */
+    if (!out[0]) {
+        char *lbl = dom_get_inner_text(n);
+        if (lbl) {
+            normalize_inline_label(lbl, out, cap);
+            tb_free(lbl);
+        }
+    }
+    if (!out[0]) {
+        const char *aria = dom_get_attr(n, "aria-label");
+        if (aria && *aria) normalize_inline_label(aria, out, cap);
+    }
+    if (!out[0]) {
+        const char *title = dom_get_attr(n, "title");
+        if (title && *title) normalize_inline_label(title, out, cap);
+    }
+    if (!out[0]) {
+        const char *type = dom_get_attr(n, "type");
+        bool is_submit = (!type || tb_strcasecmp(type, "submit") == 0);
+        if (is_submit || node_has_click_handler(n)) {
+            snprintf(out, cap, "%s", is_submit ? "Submit" : "Button");
+        }
+    }
+    return out[0] != '\0';
+}
+
+static void match_select_opt_rec(const DomNode *cur, const char *val,
+                                 const DomNode **first_opt, const DomNode **matched) {
+    for (const DomNode *ch = cur ? cur->first_child : NULL; ch && !*matched; ch = ch->next_sibling) {
+        if (ch->type != DOM_NODE_ELEMENT) continue;
+        if (ch->tag == TAG_OPTION) {
+            if (!*first_opt) *first_opt = ch;
+            const char *ov = dom_get_attr(ch, "value");
+            if (ov) {
+                if (val && strcmp(ov, val) == 0) { *matched = ch; return; }
+            } else {
+                char *ot = dom_get_text_content(ch);
+                if (ot && val && strcmp(ot, val) == 0) {
+                    *matched = ch;
+                    tb_free(ot);
+                    return;
+                }
+                tb_free(ot);
+            }
+        } else {
+            match_select_opt_rec(ch, val, first_opt, matched);
+        }
+    }
+}
+
+static void get_select_display_label(DomNode *node, char *out, size_t cap) {
+    out[0] = '\0';
+    const char *val = dom_input_get_value(node);
+    const DomNode *matched = NULL;
+    const DomNode *first_opt = NULL;
+    match_select_opt_rec(node, val, &first_opt, &matched);
+    const DomNode *pick = matched ? matched : first_opt;
+    if (pick) {
+        char *ot = dom_get_text_content(pick);
+        if (ot) {
+            normalize_inline_label(ot, out, cap);
+            tb_free(ot);
+        }
+    }
+    if (!out[0] && val && *val) {
+        normalize_inline_label(val, out, cap);
+    }
+    if (!out[0]) {
+        snprintf(out, cap, "Select");
+    }
+}
+
 /* Table layout: auto-sizes columns and renders crisp Unicode grid */
 static void collect_table_rows(DomNode *n, DomNode **rows, int *nrow, int max_rows) {
     if (!n || *nrow >= max_rows) return;
-    if (n->type == DOM_NODE_ELEMENT && n->style.display == CSS_DISP_NONE) return;
+    if (n->type == DOM_NODE_ELEMENT && !subtree_has_visible_element(n)) return;
     if (n->type == DOM_NODE_ELEMENT && n->tag == TAG_TR) {
         rows[(*nrow)++] = n;
         return;
@@ -429,6 +564,7 @@ static void measure_cell_rec(const DomNode *n, bool is_root, int *cur_w, int *ma
                              bool *prev_space, bool *prev_hit) {
     if (!n || n->type == DOM_NODE_COMMENT) return;
     if (n->type == DOM_NODE_TEXT) {
+        if (n->parent && n->parent->style.visibility_hidden) return;
         const char *t = n->text ? n->text : "";
         size_t i = 0, len = strlen(t);
         while (i < len) {
@@ -450,7 +586,7 @@ static void measure_cell_rec(const DomNode *n, bool is_root, int *cur_w, int *ma
         return;
     }
     if (n->type != DOM_NODE_ELEMENT) return;
-    if (n->style.display == CSS_DISP_NONE || n->tag == TAG_SCRIPT ||
+    if (!subtree_has_visible_element(n) || n->tag == TAG_SCRIPT ||
         n->tag == TAG_STYLE || n->tag == TAG_NOSCRIPT || n->tag == TAG_HEAD ||
         dom_has_attr(n, "hidden")) {
         return;
@@ -463,6 +599,7 @@ static void measure_cell_rec(const DomNode *n, bool is_root, int *cur_w, int *ma
         return;
     }
     if (n->tag == TAG_IMG) {
+        if (n->style.visibility_hidden) return;
         const char *alt = dom_get_attr(n, "alt");
         if (alt && *alt) {
             *cur_w += utf8_display_width(alt, strlen(alt)) + 4;
@@ -474,25 +611,27 @@ static void measure_cell_rec(const DomNode *n, bool is_root, int *cur_w, int *ma
     }
     if (n->tag == TAG_BUTTON || n->tag == TAG_INPUT ||
         n->tag == TAG_SELECT || n->tag == TAG_TEXTAREA) {
+        if (n->style.visibility_hidden) return;
         int cw = 0;
         if (n->tag == TAG_BUTTON) {
-            char *lbl = dom_get_inner_text(n);
-            const char *s = (lbl && *lbl) ? lbl : "Button";
-            cw = utf8_display_width(s, strlen(s)) + 4;
-            tb_free(lbl);
+            char lbl[160];
+            if (!get_button_label(n, lbl, sizeof(lbl))) return;
+            cw = utf8_display_width(lbl, strlen(lbl)) + 4;
         } else if (n->tag == TAG_SELECT) {
-            const char *val = dom_input_get_value((DomNode *)n);
-            const char *s = (val && *val) ? val : "Select";
-            cw = utf8_display_width(s, strlen(s)) + 6;
+            char slbl[160];
+            get_select_display_label((DomNode *)n, slbl, sizeof(slbl));
+            cw = utf8_display_width(slbl, strlen(slbl)) + 6;
         } else {
             const char *type = (n->tag == TAG_TEXTAREA) ? "textarea" : dom_get_attr(n, "type");
             if (!type || !*type) type = "text";
             if (tb_strcasecmp(type, "button") == 0 ||
                 tb_strcasecmp(type, "submit") == 0 ||
                 tb_strcasecmp(type, "reset") == 0) {
+                char vbuf[160];
                 const char *v = dom_get_attr(n, "value");
-                if (!v || !*v) v = (tb_strcasecmp(type, "submit") == 0) ? "Submit" : "Button";
-                cw = utf8_display_width(v, strlen(v)) + 4;
+                normalize_inline_label(v ? v : "", vbuf, sizeof(vbuf));
+                if (!vbuf[0]) snprintf(vbuf, sizeof(vbuf), "%s", (tb_strcasecmp(type, "submit") == 0) ? "Submit" : "Button");
+                cw = utf8_display_width(vbuf, strlen(vbuf)) + 4;
             } else if (tb_strcasecmp(type, "checkbox") == 0 ||
                        tb_strcasecmp(type, "radio") == 0) {
                 cw = 3;
@@ -556,10 +695,14 @@ static int measure_cell_width(const DomNode *cell) {
 }
 
 static void layout_table(LayoutCtx *ctx, DomNode *table_node, PenStyle parent_pen) {
-    DomNode *rows[256];
+    DomNode **rows = (DomNode **)tb_malloc(1024 * sizeof(DomNode *));
+    if (!rows) return;
     int nrow = 0;
-    collect_table_rows(table_node, rows, &nrow, 256);
-    if (nrow == 0) return;
+    collect_table_rows(table_node, rows, &nrow, 1024);
+    if (nrow == 0) {
+        tb_free(rows);
+        return;
+    }
 
     int ncols = 0;
     int col_w[32] = {0};
@@ -574,7 +717,10 @@ static void layout_table(LayoutCtx *ctx, DomNode *table_node, PenStyle parent_pe
         }
         if (c > ncols) ncols = c;
     }
-    if (ncols == 0) return;
+    if (ncols == 0) {
+        tb_free(rows);
+        return;
+    }
 
     int avail = ctx->right_limit - ctx->left_margin - (ncols * 3 + 1);
     if (avail < ncols * 3) avail = ncols * 3;
@@ -665,7 +811,7 @@ static void layout_table(LayoutCtx *ctx, DomNode *table_node, PenStyle parent_pe
                 cell = cell->next_sibling;
             }
             int cw = col_w[c];
-            if (cell && cell->style.display != CSS_DISP_NONE) {
+            if (cell && subtree_has_visible_element(cell)) {
                 ctx->cur_line            = row_start_line;
                 ctx->left_margin         = cell_x;
                 ctx->right_limit         = cell_x + cw;
@@ -688,14 +834,18 @@ static void layout_table(LayoutCtx *ctx, DomNode *table_node, PenStyle parent_pe
 
                 int cell_end = (ctx->cur_line > row_start_line) ? ctx->cur_line : (row_start_line + 1);
                 cell->box_x = (int16_t)cell_x;
-                cell->box_y = (int16_t)row_start_line;
+                cell->box_y = (int32_t)row_start_line;
                 cell->box_w = (int16_t)cw;
-                cell->box_h = (int16_t)(cell_end - row_start_line);
+                cell->box_h = (int32_t)(cell_end - row_start_line);
                 if (cell_end > max_row_end_line) max_row_end_line = cell_end;
             }
             if (cell) cell = cell->next_sibling;
             cell_x += cw + 3;
         }
+        rows[r]->box_x = (int16_t)table_left;
+        rows[r]->box_y = (int32_t)row_start_line;
+        rows[r]->box_w = (int16_t)grid_w;
+        rows[r]->box_h = (int32_t)(max_row_end_line - row_start_line);
 
         memcpy(ctx->decors, saved_decor_arr, sizeof(saved_decor_arr));
         ctx->decor_depth   = saved_decors;
@@ -726,6 +876,7 @@ static void layout_table(LayoutCtx *ctx, DomNode *table_node, PenStyle parent_pe
     if (table_node->style.margin_bottom > ctx->pending_blank_lines) {
         ctx->pending_blank_lines = table_node->style.margin_bottom;
     }
+    tb_free(rows);
 }
 
 static void ensure_adjacent_hit_gap(LayoutCtx *ctx, int my_hit_idx, int next_w) {
@@ -743,15 +894,15 @@ static void ensure_adjacent_hit_gap(LayoutCtx *ctx, int my_hit_idx, int next_w) 
 }
 
 static void layout_form_control(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen) {
+    if (node->style.visibility_hidden) return;
     PenStyle wp = pen_from_node(node, parent_pen, -1);
 
     if (node->tag == TAG_BUTTON) {
-        char *lbl = dom_get_inner_text(node);
-        const char *s = (lbl && *lbl) ? lbl : "Button";
+        char lbl[160];
+        if (!get_button_label(node, lbl, sizeof(lbl))) return;
         TbBuf b;
         tb_buf_init(&b);
-        tb_buf_printf(&b, "[ %s ]", s);
-        tb_free(lbl);
+        tb_buf_printf(&b, "[ %s ]", lbl);
 
         int w = utf8_display_width(b.data, b.len);
         ensure_adjacent_hit_gap(ctx, -2, w);
@@ -769,10 +920,11 @@ static void layout_form_control(LayoutCtx *ctx, DomNode *node, PenStyle parent_p
     }
 
     if (node->tag == TAG_SELECT) {
-        const char *val = dom_input_get_value(node);
+        char slbl[160];
+        get_select_display_label(node, slbl, sizeof(slbl));
         TbBuf b;
         tb_buf_init(&b);
-        tb_buf_printf(&b, "‹ %s ▾ ›", (val && *val) ? val : "Select");
+        tb_buf_printf(&b, "‹ %s ▾ ›", slbl);
         int w = utf8_display_width(b.data, b.len);
         ensure_adjacent_hit_gap(ctx, -2, w);
         if (!ctx->at_line_start && ctx->cur_col + w > ctx->right_limit) newline(ctx);
@@ -793,11 +945,13 @@ static void layout_form_control(LayoutCtx *ctx, DomNode *node, PenStyle parent_p
     if (tb_strcasecmp(type, "button") == 0 ||
         tb_strcasecmp(type, "submit") == 0 ||
         tb_strcasecmp(type, "reset") == 0) {
+        char vbuf[160];
         const char *v = dom_get_attr(node, "value");
-        if (!v || !*v) v = (tb_strcasecmp(type, "submit") == 0) ? "Submit" : "Button";
+        normalize_inline_label(v ? v : "", vbuf, sizeof(vbuf));
+        if (!vbuf[0]) snprintf(vbuf, sizeof(vbuf), "%s", (tb_strcasecmp(type, "submit") == 0) ? "Submit" : "Button");
         TbBuf b;
         tb_buf_init(&b);
-        tb_buf_printf(&b, "[ %s ]", v);
+        tb_buf_printf(&b, "[ %s ]", vbuf);
         int w = utf8_display_width(b.data, b.len);
         ensure_adjacent_hit_gap(ctx, -2, w);
         if (!ctx->at_line_start && ctx->cur_col + w > ctx->right_limit) newline(ctx);
@@ -896,32 +1050,107 @@ static void layout_form_control(LayoutCtx *ctx, DomNode *node, PenStyle parent_p
     tb_buf_free(&b);
 }
 
+static bool subtree_has_rendered_visuals(const DomNode *n, bool is_root) {
+    if (!n || n->type == DOM_NODE_COMMENT) return false;
+    if (n->type == DOM_NODE_TEXT) {
+        if (n->parent && n->parent->style.visibility_hidden) return false;
+        for (const char *p = n->text; p && *p; p++) {
+            if (!tb_isspace(*p)) return true;
+        }
+        return false;
+    }
+    if (n->type == DOM_NODE_ELEMENT) {
+        if (!is_root && node_box_hidden(n)) return false;
+        if (!n->style.visibility_hidden) {
+            if (n->tag == TAG_BUTTON || n->tag == TAG_INPUT ||
+                n->tag == TAG_SELECT || n->tag == TAG_TEXTAREA) return true;
+            if (n->tag == TAG_IMG) {
+                const char *alt = dom_get_attr(n, "alt");
+                if (alt && *alt) return true;
+            }
+        }
+        for (const DomNode *ch = n->first_child; ch; ch = ch->next_sibling) {
+            if (subtree_has_rendered_visuals(ch, false)) return true;
+        }
+    }
+    return false;
+}
+
+static bool try_emit_icon_only_interactive(LayoutCtx *ctx, DomNode *node, PenStyle my_pen) {
+    if (!node || node->style.visibility_hidden || node_box_hidden(node)) return false;
+    bool is_link  = (node->tag == TAG_A && dom_has_attr(node, "href"));
+    bool is_label = (node->tag == TAG_LABEL && dom_has_attr(node, "for"));
+    if (!is_link && !is_label) return false;
+    if (is_label && node->owner_doc && node->owner_doc->root) {
+        const char *for_id = dom_get_attr(node, "for");
+        DomNode *target = (for_id && *for_id) ? dom_get_element_by_id(node->owner_doc->root, for_id) : NULL;
+        if (!target || !node_box_hidden(target)) return false;
+    }
+    if (subtree_has_rendered_visuals(node, true)) return false;
+
+    char lbl[160] = "";
+    const char *aria = dom_get_attr(node, "aria-label");
+    if (aria && *aria) normalize_inline_label(aria, lbl, sizeof(lbl));
+    if (!lbl[0]) {
+        char *raw = dom_get_text_content(node);
+        if (raw) {
+            normalize_inline_label(raw, lbl, sizeof(lbl));
+            tb_free(raw);
+        }
+    }
+    if (!lbl[0]) {
+        const char *title = dom_get_attr(node, "title");
+        if (title && *title) normalize_inline_label(title, lbl, sizeof(lbl));
+    }
+    if (!lbl[0] && is_label && node->owner_doc && node->owner_doc->root) {
+        const char *for_id = dom_get_attr(node, "for");
+        DomNode *target = (for_id && *for_id) ? dom_get_element_by_id(node->owner_doc->root, for_id) : NULL;
+        if (target) {
+            const char *t_aria = dom_get_attr(target, "aria-label");
+            if (t_aria && *t_aria) normalize_inline_label(t_aria, lbl, sizeof(lbl));
+        }
+    }
+    if (!lbl[0]) return false;
+
+    TbBuf b;
+    tb_buf_init(&b);
+    tb_buf_printf(&b, "[ %s ]", lbl);
+    my_pen.fg   = css_rgb(56, 189, 248);
+    my_pen.bold = 1;
+    emit_inline_text(ctx, b.data, b.len, my_pen, false);
+    tb_buf_free(&b);
+    return true;
+}
+
 static void layout_flex_item_inline(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen) {
     if (!node) return;
     if (node->type == DOM_NODE_TEXT) {
+        if (node->parent && node->parent->style.visibility_hidden) return;
         emit_inline_text(ctx, node->text, node->text ? strlen(node->text) : 0, parent_pen, false);
         return;
     }
-    if (node->type != DOM_NODE_ELEMENT || node->style.display == CSS_DISP_NONE) return;
+    if (node->type != DOM_NODE_ELEMENT || !subtree_has_visible_element(node)) return;
     if (node->tag == TAG_BUTTON || node->tag == TAG_INPUT ||
         node->tag == TAG_SELECT || node->tag == TAG_TEXTAREA) {
         int sx = ctx->at_line_start ? ctx->left_margin : ctx->cur_col;
         int sy = ctx->cur_line;
         layout_form_control(ctx, node, parent_pen);
         node->box_x = (int16_t)sx;
-        node->box_y = (int16_t)sy;
+        node->box_y = (int32_t)sy;
         node->box_w = (int16_t)(ctx->cur_col - sx > 0 ? ctx->cur_col - sx : 1);
         node->box_h = 1;
         return;
     }
     int hit_idx = parent_pen.hit_index;
-    if (node->tag == TAG_A && dom_has_attr(node, "href")) {
-        hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_LINK, node);
-    } else if (node_has_click_handler(node)) {
-        hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_CLICKABLE, node);
+    if (!node->style.visibility_hidden) {
+        if (node->tag == TAG_A && dom_has_attr(node, "href")) {
+            hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_LINK, node);
+        } else if (node_has_click_handler(node)) {
+            hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_CLICKABLE, node);
+        }
     }
     PenStyle my_pen = pen_from_node(node, parent_pen, hit_idx);
-    if (node->style.bg_set && node->style.bg.mode == CSS_COLOR_RGB) {
+    if (!node->style.visibility_hidden && node->style.bg_set && node->style.bg.mode == CSS_COLOR_RGB) {
         my_pen.bg = node->style.bg;
     }
     int pad_l = node->style.margin_left + node->style.padding_left;
@@ -933,8 +1162,10 @@ static void layout_flex_item_inline(LayoutCtx *ctx, DomNode *node, PenStyle pare
     start_content_on_line(ctx);
     int item_start_col = ctx->cur_col;
     int item_start_line = ctx->cur_line;
-    for (DomNode *ch = node->first_child; ch; ch = ch->next_sibling) {
-        layout_flex_item_inline(ctx, ch, my_pen);
+    if (!try_emit_icon_only_interactive(ctx, node, my_pen)) {
+        for (DomNode *ch = node->first_child; ch; ch = ch->next_sibling) {
+            layout_flex_item_inline(ctx, ch, my_pen);
+        }
     }
     if (node->style.width_cols > 0 && ctx->cur_col - item_start_col < node->style.width_cols) {
         ctx->cur_col = item_start_col + node->style.width_cols;
@@ -943,9 +1174,9 @@ static void layout_flex_item_inline(LayoutCtx *ctx, DomNode *node, PenStyle pare
         ctx->cur_col += pad_r;
     }
     node->box_x = (int16_t)item_start_col;
-    node->box_y = (int16_t)item_start_line;
+    node->box_y = (int32_t)item_start_line;
     node->box_w = (int16_t)(ctx->cur_col - item_start_col > 0 ? ctx->cur_col - item_start_col : 1);
-    node->box_h = (int16_t)(ctx->cur_line - item_start_line + 1);
+    node->box_h = (int32_t)(ctx->cur_line - item_start_line + 1);
 }
 
 static void shift_spans_in_range(LayoutDoc *ld, int line_idx, int col_min, int col_max, int shift) {
@@ -972,6 +1203,7 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
     if (!node) return;
 
     if (node->type == DOM_NODE_TEXT) {
+        if (node->parent && node->parent->style.visibility_hidden) return;
         bool pre = (node->parent && node->parent->style.pre);
         emit_inline_text(ctx, node->text, node->text ? strlen(node->text) : 0, parent_pen, pre);
         return;
@@ -989,7 +1221,7 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
 
     /* Element Node */
     const CssStyle *st = &node->style;
-    if (st->display == CSS_DISP_NONE) {
+    if (!subtree_has_visible_element(node)) {
         node->box_x = 0;
         node->box_y = 0;
         node->box_w = 0;
@@ -998,20 +1230,25 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
     }
 
     if (node->tag == TAG_BR) {
-        if (ctx->at_line_start) start_content_on_line(ctx);
-        newline(ctx);
+        if (!st->visibility_hidden) {
+            if (ctx->at_line_start) start_content_on_line(ctx);
+            newline(ctx);
+        }
         return;
     }
     if (node->tag == TAG_HR) {
         node->box_x = (int16_t)ctx->left_margin;
-        node->box_y = (int16_t)ctx->cur_line;
+        node->box_y = (int32_t)ctx->cur_line;
         node->box_w = (int16_t)(ctx->right_limit - ctx->left_margin);
         node->box_h = 1;
-        draw_horiz_border(ctx, ctx->left_margin, ctx->right_limit - 1, "─", "─",
-                          css_rgb(71, 85, 105), (CssColor){0});
+        if (!st->visibility_hidden) {
+            draw_horiz_border(ctx, ctx->left_margin, ctx->right_limit - 1, "─", "─",
+                              css_rgb(71, 85, 105), (CssColor){0});
+        }
         return;
     }
     if (node->tag == TAG_IMG) {
+        if (st->visibility_hidden) return;
         const char *alt = dom_get_attr(node, "alt");
         if (alt && *alt) {
             TbBuf b;
@@ -1023,7 +1260,7 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
             int sy = ctx->cur_line;
             emit_inline_text(ctx, b.data, b.len, ip, false);
             node->box_x = (int16_t)sx;
-            node->box_y = (int16_t)sy;
+            node->box_y = (int32_t)sy;
             node->box_w = (int16_t)utf8_display_width(b.data, b.len);
             node->box_h = 1;
             tb_buf_free(&b);
@@ -1036,7 +1273,7 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
         int sy = ctx->cur_line;
         layout_form_control(ctx, node, parent_pen);
         node->box_x = (int16_t)sx;
-        node->box_y = (int16_t)sy;
+        node->box_y = (int32_t)sy;
         node->box_w = (int16_t)(ctx->cur_col - sx > 0 ? ctx->cur_col - sx : 1);
         node->box_h = 1;
         return;
@@ -1045,21 +1282,23 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
         int sy = ctx->cur_line;
         node->box_x = (int16_t)ctx->left_margin;
         layout_table(ctx, node, parent_pen);
-        node->box_y = (int16_t)sy;
+        node->box_y = (int32_t)sy;
         node->box_w = (int16_t)(ctx->right_limit - ctx->left_margin);
-        node->box_h = (int16_t)(ctx->cur_line - sy > 0 ? ctx->cur_line - sy : 1);
+        node->box_h = (int32_t)(ctx->cur_line - sy > 0 ? ctx->cur_line - sy : 1);
         return;
     }
 
     /* Determine interactivity hit box if link or clickable element */
     int hit_idx = parent_pen.hit_index;
     bool new_hit = false;
-    if (node->tag == TAG_A && dom_has_attr(node, "href")) {
-        hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_LINK, node);
-        new_hit = true;
-    } else if (node_has_click_handler(node)) {
-        hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_CLICKABLE, node);
-        new_hit = true;
+    if (!st->visibility_hidden) {
+        if (node->tag == TAG_A && dom_has_attr(node, "href")) {
+            hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_LINK, node);
+            new_hit = true;
+        } else if (node_has_click_handler(node)) {
+            hit_idx = add_hit(ctx->ld, -1, 0, 0, HIT_CLICKABLE, node);
+            new_hit = true;
+        }
     }
     PenStyle my_pen = pen_from_node(node, parent_pen, hit_idx);
 
@@ -1074,23 +1313,32 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
         }
         int sx = ctx->at_line_start ? ctx->left_margin : ctx->cur_col;
         int sy = ctx->cur_line;
-        for (DomNode *ch = node->first_child; ch; ch = ch->next_sibling) {
-            layout_node(ctx, ch, my_pen, 0);
+        if (!try_emit_icon_only_interactive(ctx, node, my_pen)) {
+            for (DomNode *ch = node->first_child; ch; ch = ch->next_sibling) {
+                layout_node(ctx, ch, my_pen, 0);
+            }
         }
         if (pad_r > 0 && !ctx->at_line_start && ctx->cur_col + pad_r < ctx->right_limit) {
             ctx->cur_col += pad_r;
         }
         node->box_x = (int16_t)sx;
-        node->box_y = (int16_t)sy;
+        node->box_y = (int32_t)sy;
         node->box_w = (int16_t)(ctx->cur_line == sy && ctx->cur_col > sx ? ctx->cur_col - sx : (ctx->right_limit - sx));
-        node->box_h = (int16_t)(ctx->cur_line - sy + 1);
+        node->box_h = (int32_t)(ctx->cur_line - sy + 1);
         return;
     }
 
     /* Block, Flex, or List-Item Container */
-    newline(ctx);
-    if (st->margin_top > ctx->pending_blank_lines) {
-        ctx->pending_blank_lines = st->margin_top;
+    if (ctx->after_list_marker && node->tag != TAG_UL && node->tag != TAG_OL &&
+        st->display != CSS_DISP_LIST_ITEM && !st->border) {
+        ctx->after_list_marker   = false;
+        ctx->pending_blank_lines = 0;
+    } else {
+        ctx->after_list_marker = false;
+        newline(ctx);
+        if (st->margin_top > ctx->pending_blank_lines) {
+            ctx->pending_blank_lines = st->margin_top;
+        }
     }
 
     int saved_left  = ctx->left_margin;
@@ -1115,11 +1363,11 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
     int box_start_line = ctx->cur_line + ctx->pending_blank_lines;
     bool pushed_decor = false;
 
-    bool use_box_bg = (st->bg_set && st->bg.mode == CSS_COLOR_RGB &&
+    bool use_box_bg = (!st->visibility_hidden && st->bg_set && st->bg.mode == CSS_COLOR_RGB &&
                        node->tag != TAG_HTML && node->tag != TAG_BODY &&
                        ((int)st->bg.r + (int)st->bg.g + (int)st->bg.b <= 600));
 
-    if (st->border || node->tag == TAG_BLOCKQUOTE || use_box_bg) {
+    if (!st->visibility_hidden && (st->border || node->tag == TAG_BLOCKQUOTE || use_box_bg)) {
         flush_pending_blanks(ctx);
         box_start_line = ctx->cur_line;
         if (st->border) {
@@ -1172,8 +1420,9 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
 
         for (DomNode *ch = node->first_child; ch && n_items < 64; ch = ch->next_sibling) {
             if (ch->type == DOM_NODE_COMMENT) continue;
-            if (ch->type == DOM_NODE_ELEMENT && ch->style.display == CSS_DISP_NONE) continue;
+            if (ch->type == DOM_NODE_ELEMENT && !subtree_has_visible_element(ch)) continue;
             if (ch->type == DOM_NODE_TEXT) {
+                if (st->visibility_hidden) continue;
                 const char *t = ch->text ? ch->text : "";
                 while (*t && tb_isspace(*t)) t++;
                 if (!*t) continue;
@@ -1217,7 +1466,7 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
             }
         }
     } else {
-        if (st->display == CSS_DISP_LIST_ITEM) {
+        if (st->display == CSS_DISP_LIST_ITEM && !st->visibility_hidden) {
             start_content_on_line(ctx);
             PenStyle bp = parent_pen;
             bp.fg        = css_rgb(56, 189, 248);
@@ -1228,17 +1477,21 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
             else snprintf(marker, sizeof(marker), " • ");
             int mw = utf8_display_width(marker, strlen(marker));
             append_span_raw(ctx->ld, ctx->cur_line, ctx->cur_col, marker, strlen(marker), mw, bp);
-            ctx->cur_col     += mw;
-            ctx->left_margin += mw;
+            ctx->cur_col           += mw;
+            ctx->left_margin       += mw;
+            ctx->after_list_marker  = true;
         }
 
-        int child_ord = (node->tag == TAG_OL) ? 1 : 0;
-        for (DomNode *ch = node->first_child; ch; ch = ch->next_sibling) {
-            int pass_ord = 0;
-            if (ch->type == DOM_NODE_ELEMENT && ch->style.display == CSS_DISP_LIST_ITEM) {
-                pass_ord = (node->tag == TAG_OL) ? child_ord++ : 0;
+        if (!try_emit_icon_only_interactive(ctx, node, my_pen)) {
+            int child_ord = (node->tag == TAG_OL) ? 1 : 0;
+            for (DomNode *ch = node->first_child; ch; ch = ch->next_sibling) {
+                int pass_ord = 0;
+                if (ch->type == DOM_NODE_ELEMENT && ch->style.display == CSS_DISP_LIST_ITEM &&
+                    subtree_has_visible_element(ch)) {
+                    pass_ord = (node->tag == TAG_OL) ? child_ord++ : 0;
+                }
+                layout_node(ctx, ch, my_pen, pass_ord);
             }
-            layout_node(ctx, ch, my_pen, pass_ord);
         }
     }
 
@@ -1262,9 +1515,9 @@ static void layout_node(LayoutCtx *ctx, DomNode *node, PenStyle parent_pen, int 
 
     int box_end_line = ctx->cur_line;
     node->box_x = (int16_t)box_left;
-    node->box_y = (int16_t)box_start_line;
+    node->box_y = (int32_t)box_start_line;
     node->box_w = (int16_t)(box_right - box_left + 1);
-    node->box_h = (int16_t)(box_end_line > box_start_line ? box_end_line - box_start_line : 1);
+    node->box_h = (int32_t)(box_end_line > box_start_line ? box_end_line - box_start_line : 1);
 
     ctx->left_margin = saved_left;
     ctx->right_limit = saved_right;
@@ -1315,7 +1568,7 @@ void layout_build(LayoutDoc *ld, DomDocument *doc, int viewport_w,
     layout_node(&ctx, doc->body ? doc->body : doc->root, root_pen, 0);
     newline(&ctx);
     if (doc->html) {
-        doc->html->box_h = (int16_t)(ld->line_count > 0 ? ld->line_count : 1);
+        doc->html->box_h = (int32_t)(ld->line_count > 0 ? ld->line_count : 1);
     }
 
     /* Materialize compact plain-text line cache for fast `/` search */

@@ -11,6 +11,9 @@ static void on_dom_node_destroy(void *userdata, DomNode *node) {
     if (vm && vm->focused_node == node) {
         vm->focused_node = NULL;
     }
+    if (vm && vm->active_edit_node == node) {
+        vm->active_edit_node = NULL;
+    }
     if (vm && vm->on_node_destroy) {
         vm->on_node_destroy(vm->host_userdata, node);
     }
@@ -221,7 +224,8 @@ static bool get_computed_style_prop(JsVm *vm, DomNode *n, const char *prop_in, J
         return true;
     }
     if (strcmp(kebab, "visibility") == 0) {
-        *out = js_obj_val((JsObj *)js_str_cstr(vm, st->display == CSS_DISP_NONE ? "hidden" : "visible"));
+        const char *vis = (st->display == CSS_DISP_NONE || st->visibility_hidden) ? "hidden" : "visible";
+        *out = js_obj_val((JsObj *)js_str_cstr(vm, vis));
         return true;
     }
     if (strcmp(kebab, "color") == 0) {
@@ -450,6 +454,56 @@ static void collect_form_controls_rec(DomNode *n, JsVm *vm, JsObj *arr) {
     }
 }
 
+static void ensure_inline_handler_compiled(JsVm *vm, DomNode *n, const char *type);
+static bool is_node_connected(const DomNode *n);
+static void exec_single_dynamic_script(JsVm *vm, DomNode *sn);
+
+static bool is_idl_event_prop(const char *key) {
+    if (!key || key[0] != 'o' || key[1] != 'n' || key[2] < 'a' || key[2] > 'z') return false;
+    const char *ev = key + 2;
+    static const char *const IDL_EVENTS[] = {
+        "click", "dblclick", "input", "change", "submit", "reset",
+        "keydown", "keyup", "keypress", "focus", "blur",
+        "load", "error", "scroll", "resize",
+        "mousedown", "mouseup", "mousemove", "mouseover", "mouseout",
+        "mouseenter", "mouseleave", "wheel", "contextmenu",
+        "touchstart", "touchend", "touchmove", "touchcancel",
+        "pointerdown", "pointerup", "pointermove", "pointercancel",
+        "hashchange", "popstate", "close", "cancel",
+        "readystatechange", "loadend", "abort", "timeout", "progress"
+    };
+    for (size_t i = 0; i < sizeof(IDL_EVENTS) / sizeof(IDL_EVENTS[0]); i++) {
+        if (strcmp(ev, IDL_EVENTS[i]) == 0) return true;
+    }
+    return false;
+}
+
+static JsVal get_node_inline_listener(JsVm *vm, DomNode *n, const char *ev_type) {
+    if (!n || !ev_type) return js_null();
+    if (n->type == DOM_NODE_ELEMENT) {
+        ensure_inline_handler_compiled(vm, n, ev_type);
+    }
+    for (DomListener *ls = n->listeners; ls; ls = ls->next) {
+        if (ls->is_inline && strcmp(ls->type, ev_type) == 0 && ls->js_fn) {
+            return js_obj_val((JsObj *)ls->js_fn);
+        }
+    }
+    return js_null();
+}
+
+static void collect_select_options_rec(DomNode *n, DomNodeList *out) {
+    if (!n) return;
+    for (DomNode *ch = n->first_child; ch; ch = ch->next_sibling) {
+        if (ch->type == DOM_NODE_ELEMENT) {
+            if (ch->tag == TAG_OPTION) {
+                dom_nodelist_push(out, ch);
+            } else {
+                collect_select_options_rec(ch, out);
+            }
+        }
+    }
+}
+
 /* Virtual Getters & Setters on DOM / Window / Style / Location / Performance / Storage */
 bool js_dom_get_virtual(JsVm *vm, JsMapObj *m, const char *key, JsVal *out) {
     JsNativeTag tag = (JsNativeTag)m->hdr.native_tag;
@@ -625,7 +679,7 @@ bool js_dom_get_virtual(JsVm *vm, JsMapObj *m, const char *key, JsVal *out) {
             return true;
         }
         if (strcmp(key, "hash") == 0) {
-            char hb[140] = "";
+            char hb[264] = "";
             if (ok && u.fragment[0]) snprintf(hb, sizeof(hb), "#%s", u.fragment);
             *out = js_obj_val((JsObj *)js_str_cstr(vm, hb));
             return true;
@@ -727,8 +781,16 @@ bool js_dom_get_virtual(JsVm *vm, JsMapObj *m, const char *key, JsVal *out) {
         if (strcmp(key, "body") == 0)            { *out = js_wrap_dom_node(vm, doc->body); return true; }
         if (strcmp(key, "head") == 0)            { *out = js_wrap_dom_node(vm, doc->head); return true; }
         if (strcmp(key, "documentElement") == 0) { *out = js_wrap_dom_node(vm, doc->html); return true; }
-        if (strcmp(key, "activeElement") == 0)   { *out = js_wrap_dom_node(vm, vm->focused_node ? vm->focused_node : doc->body); return true; }
+        if (strcmp(key, "activeElement") == 0) {
+            DomNode *ae = vm->active_edit_node ? vm->active_edit_node : (vm->focused_node ? vm->focused_node : doc->body);
+            *out = js_wrap_dom_node(vm, ae);
+            return true;
+        }
         if (strcmp(key, "nodeType") == 0)        { *out = js_num(9); return true; }
+        if (doc->root && is_idl_event_prop(key)) {
+            *out = get_node_inline_listener(vm, doc->root, key + 2);
+            return true;
+        }
         if (strcmp(key, "forms") == 0 || strcmp(key, "images") == 0) {
             const char *sel = (strcmp(key, "forms") == 0) ? "form" : "img";
             vm->gc_pause++;
@@ -803,6 +865,59 @@ bool js_dom_get_virtual(JsVm *vm, JsMapObj *m, const char *key, JsVal *out) {
         }
         if (strcmp(key, "checked") == 0) {
             *out = js_bool(dom_input_get_checked(n));
+            return true;
+        }
+        if (is_idl_event_prop(key)) {
+            *out = get_node_inline_listener(vm, n, key + 2);
+            return true;
+        }
+        if (strcmp(key, "open") == 0 && (n->tag == TAG_DIALOG || n->tag == TAG_DETAILS)) {
+            *out = js_bool(dom_has_attr(n, "open"));
+            return true;
+        }
+        if (n->tag == TAG_OPTION && strcmp(key, "selected") == 0) {
+            DomNode *sel = n->parent;
+            while (sel && sel->tag != TAG_SELECT) sel = sel->parent;
+            if (sel) {
+                const char *cur_v = dom_input_get_value(sel);
+                const char *ov    = dom_get_attr(n, "value");
+                char *ot          = ov ? NULL : dom_get_text_content(n);
+                const char *eff   = ov ? ov : (ot ? ot : "");
+                bool match = (strcmp(eff, cur_v ? cur_v : "") == 0);
+                tb_free(ot);
+                *out = js_bool(match);
+            } else {
+                *out = js_bool(dom_has_attr(n, "selected"));
+            }
+            return true;
+        }
+        if (n->tag == TAG_SELECT && (strcmp(key, "options") == 0 || strcmp(key, "selectedIndex") == 0)) {
+            DomNodeList opts;
+            dom_nodelist_init(&opts);
+            collect_select_options_rec(n, &opts);
+            if (strcmp(key, "options") == 0) {
+                vm->gc_pause++;
+                JsObj *arr = js_arr_new(vm, (uint32_t)(opts.count > 0 ? opts.count : 4));
+                for (size_t i = 0; i < opts.count; i++) {
+                    js_arr_push(vm, arr, js_wrap_dom_node(vm, opts.items[i]));
+                }
+                vm->gc_pause--;
+                dom_nodelist_free(&opts);
+                *out = js_obj_val(arr);
+                return true;
+            }
+            const char *cur_v = dom_input_get_value(n);
+            int sel_idx = -1;
+            for (size_t i = 0; i < opts.count; i++) {
+                const char *ov  = dom_get_attr(opts.items[i], "value");
+                char *ot        = ov ? NULL : dom_get_text_content(opts.items[i]);
+                const char *eff = ov ? ov : (ot ? ot : "");
+                if (sel_idx < 0 && strcmp(eff, cur_v ? cur_v : "") == 0) sel_idx = (int)i;
+                tb_free(ot);
+            }
+            if (sel_idx < 0 && opts.count > 0) sel_idx = 0;
+            dom_nodelist_free(&opts);
+            *out = js_num((double)sel_idx);
             return true;
         }
         if (strcmp(key, "disabled") == 0) {
@@ -1068,6 +1183,15 @@ bool js_dom_set_virtual(JsVm *vm, JsMapObj *m, const char *key, JsVal val) {
     }
 
     if (tag == NATIVE_TAG_DOCUMENT) {
+        if (strncmp(key, "on", 2) == 0 && key[2] >= 'a' && key[2] <= 'z' && vm->doc && vm->doc->root) {
+            const char *ev_type = key + 2;
+            remove_node_listener(vm->doc->root, ev_type, NULL);
+            if (val.type == JS_OBJECT && val.u.obj &&
+                (val.u.obj->obj_type == OBJ_FUNC || val.u.obj->obj_type == OBJ_NATIVE_FN)) {
+                add_node_listener(vm->doc->root, ev_type, val.u.obj, true);
+            }
+            return true;
+        }
         if (strcmp(key, "title") == 0 && vm->doc) {
             JsStr *vs = js_to_str(vm, val);
             dom_set_title(vm->doc, vs ? vs->data : "");
@@ -1119,8 +1243,55 @@ bool js_dom_set_virtual(JsVm *vm, JsMapObj *m, const char *key, JsVal val) {
             strcmp(key, "type") == 0 || strcmp(key, "title") == 0 ||
             strcmp(key, "alt") == 0 || strcmp(key, "action") == 0 ||
             strcmp(key, "method") == 0) {
-            JsStr *s = js_to_str(vm, val);
+            JsStr *s = (val.type == JS_BOOL && !val.u.boolean) ? js_str_cstr(vm, "") : js_to_str(vm, val);
             dom_set_attr(n, key, s ? s->data : "");
+            if (n->tag == TAG_SCRIPT && strcmp(key, "src") == 0 &&
+                s && s->len > 0 && !n->script_executed && is_node_connected(n)) {
+                exec_single_dynamic_script(vm, n);
+            }
+            return true;
+        }
+        if (strcmp(key, "open") == 0 && (n->tag == TAG_DIALOG || n->tag == TAG_DETAILS)) {
+            if (js_to_bool(val)) dom_set_attr(n, "open", "");
+            else dom_remove_attr(n, "open");
+            if (vm->doc) {
+                vm->doc->dirty_style  = true;
+                vm->doc->dirty_layout = true;
+            }
+            return true;
+        }
+        if (n->tag == TAG_OPTION && strcmp(key, "selected") == 0) {
+            bool on = js_to_bool(val);
+            if (on) dom_set_attr(n, "selected", "");
+            else dom_remove_attr(n, "selected");
+            if (on) {
+                DomNode *sel = n->parent;
+                while (sel && sel->tag != TAG_SELECT) sel = sel->parent;
+                if (sel) {
+                    const char *ov = dom_get_attr(n, "value");
+                    char *ot = ov ? NULL : dom_get_text_content(n);
+                    dom_input_set_value(sel, ov ? ov : (ot ? ot : ""));
+                    tb_free(ot);
+                }
+            }
+            return true;
+        }
+        if (n->tag == TAG_SELECT && strcmp(key, "selectedIndex") == 0) {
+            int idx = (int)js_to_num(vm, val);
+            DomNodeList opts;
+            dom_nodelist_init(&opts);
+            collect_select_options_rec(n, &opts);
+            if (idx >= 0 && (size_t)idx < opts.count) {
+                for (size_t i = 0; i < opts.count; i++) {
+                    if ((int)i == idx) dom_set_attr(opts.items[i], "selected", "");
+                    else dom_remove_attr(opts.items[i], "selected");
+                }
+                const char *ov = dom_get_attr(opts.items[idx], "value");
+                char *ot = ov ? NULL : dom_get_text_content(opts.items[idx]);
+                dom_input_set_value(n, ov ? ov : (ot ? ot : ""));
+                tb_free(ot);
+            }
+            dom_nodelist_free(&opts);
             return true;
         }
         if (strcmp(key, "value") == 0) {
@@ -1147,6 +1318,10 @@ bool js_dom_set_virtual(JsVm *vm, JsMapObj *m, const char *key, JsVal val) {
                            ? js_str_cstr(vm, "")
                            : js_to_str(vm, val);
             dom_set_text_content(n, s ? s->data : "");
+            if (n->tag == TAG_SCRIPT && s && s->len > 0 &&
+                !n->script_executed && is_node_connected(n) && !dom_has_attr(n, "src")) {
+                exec_single_dynamic_script(vm, n);
+            }
             return true;
         }
         if (strcmp(key, "innerHTML") == 0) {
@@ -1174,6 +1349,91 @@ static DomNode *arg_to_dom_node(JsVm *vm, JsVal v) {
     if (!vm->doc) return NULL;
     JsStr *s = js_to_str(vm, v);
     return dom_create_text(vm->doc, s ? s->data : "");
+}
+
+static bool is_node_connected(const DomNode *n) {
+    if (!n) return false;
+    const DomNode *top = n;
+    while (top->parent) top = top->parent;
+    return top->type == DOM_NODE_DOCUMENT;
+}
+
+static bool is_executable_script_type(const DomNode *sn) {
+    const char *type = dom_get_attr(sn, "type");
+    if (!type || !*type) return true;
+    return tb_strcasecmp(type, "text/javascript") == 0 ||
+           tb_strcasecmp(type, "application/javascript") == 0 ||
+           tb_strcasecmp(type, "application/ecmascript") == 0 ||
+           tb_strcasecmp(type, "text/ecmascript") == 0 ||
+           tb_strcasecmp(type, "module") == 0;
+}
+
+static void exec_single_dynamic_script(JsVm *vm, DomNode *sn) {
+    if (!vm || !sn || sn->tag != TAG_SCRIPT || sn->script_executed || !is_node_connected(sn)) return;
+    if (!is_executable_script_type(sn)) return;
+
+    const char *src = dom_get_attr(sn, "src");
+    if (src && *src) {
+        sn->script_executed = true;
+        if (!vm->on_fetch) return;
+        int sp = vm->temp_sp;
+        JsVal sn_wrap = js_wrap_dom_node(vm, sn);
+        js_temp_push(vm, sn_wrap);
+
+        const char *saved_hdrs = vm->fetch_extra_headers;
+        const char *saved_ct   = vm->fetch_content_type;
+        vm->fetch_extra_headers = NULL;
+        vm->fetch_content_type  = NULL;
+
+        int status = 0;
+        char *text = NULL;
+        bool ok = vm->on_fetch(vm->host_userdata, src, "GET", NULL, &status, &text);
+
+        vm->fetch_extra_headers = saved_hdrs;
+        vm->fetch_content_type  = saved_ct;
+
+        DomNode *live_sn = unwrap_node(sn_wrap);
+        if (ok && status >= 200 && status < 400 && text) {
+            uint32_t saved_steps = vm->steps;
+            vm->steps = 0;
+            js_eval(vm, text, strlen(text), NULL);
+            vm->steps = saved_steps;
+            tb_free(text);
+            live_sn = unwrap_node(sn_wrap);
+            if (live_sn) js_dispatch_dom_event(vm, live_sn, "load", NULL, false);
+        } else {
+            tb_free(text);
+            if (live_sn) js_dispatch_dom_event(vm, live_sn, "error", NULL, false);
+        }
+        vm->temp_sp = sp;
+    } else {
+        char *code = dom_get_text_content(sn);
+        if (code && *code) {
+            sn->script_executed = true;
+            uint32_t saved_steps = vm->steps;
+            vm->steps = 0;
+            js_eval(vm, code, strlen(code), NULL);
+            vm->steps = saved_steps;
+        }
+        tb_free(code);
+    }
+}
+
+static void collect_unexecuted_scripts_rec(DomNode *n, DomNodeList *out) {
+    if (!n) return;
+    if (n->type == DOM_NODE_ELEMENT && n->tag == TAG_SCRIPT && !n->script_executed) {
+        dom_nodelist_push(out, n);
+        return;
+    }
+    for (DomNode *ch = n->first_child; ch; ch = ch->next_sibling) {
+        collect_unexecuted_scripts_rec(ch, out);
+    }
+}
+
+static void exec_collected_scripts(JsVm *vm, DomNodeList *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        exec_single_dynamic_script(vm, list->items[i]);
+    }
 }
 
 /* Document & Element Native Methods */
@@ -1208,6 +1468,9 @@ typedef enum {
     DOM_CLICK,
     DOM_FOCUS_BLUR,
     DOM_BLUR,
+    DOM_DIALOG_SHOW,
+    DOM_DIALOG_SHOW_MODAL,
+    DOM_DIALOG_CLOSE,
     DOM_GET_ELEMENT_BY_ID = 40,
     DOM_QUERY_SELECTOR,
     DOM_QUERY_SELECTOR_ALL,
@@ -1290,13 +1553,25 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
         /* Node tree mutations */
         case DOM_APPEND_CHILD: {
             DomNode *ch = argc > 0 ? unwrap_node(argv[0]) : NULL;
-            if (!ch || !dom_append_child(n, ch)) return js_null();
+            if (!ch) return js_null();
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
+            collect_unexecuted_scripts_rec(ch, &sc);
+            if (!dom_append_child(n, ch)) { dom_nodelist_free(&sc); return js_null(); }
+            if (sc.count > 0 && is_node_connected(n)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return argv[0];
         }
         case DOM_INSERT_BEFORE: {
             DomNode *nn  = argc > 0 ? unwrap_node(argv[0]) : NULL;
             DomNode *ref = (argc > 1 && argv[1].type != JS_NULL && argv[1].type != JS_UNDEFINED) ? unwrap_node(argv[1]) : NULL;
-            if (!nn || !dom_insert_before(n, nn, ref)) return js_null();
+            if (!nn) return js_null();
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
+            collect_unexecuted_scripts_rec(nn, &sc);
+            if (!dom_insert_before(n, nn, ref)) { dom_nodelist_free(&sc); return js_null(); }
+            if (sc.count > 0 && is_node_connected(n)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return argv[0];
         }
         case DOM_REMOVE_CHILD: {
@@ -1307,7 +1582,13 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
         case DOM_REPLACE_CHILD: {
             DomNode *nn = argc > 0 ? unwrap_node(argv[0]) : NULL;
             DomNode *on = argc > 1 ? unwrap_node(argv[1]) : NULL;
-            if (!nn || !on || !dom_replace_child(n, nn, on)) return js_null();
+            if (!nn || !on) return js_null();
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
+            collect_unexecuted_scripts_rec(nn, &sc);
+            if (!dom_replace_child(n, nn, on)) { dom_nodelist_free(&sc); return js_null(); }
+            if (sc.count > 0 && is_node_connected(n)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return argv[1];
         }
         case DOM_REMOVE: {
@@ -1324,35 +1605,65 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
             return js_bool(dom_contains(n, other));
         }
         case DOM_APPEND: {
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
             for (int i = 0; i < argc; i++) {
                 DomNode *ch = arg_to_dom_node(vm, argv[i]);
-                if (ch) dom_append_child(n, ch);
+                if (ch) {
+                    collect_unexecuted_scripts_rec(ch, &sc);
+                    dom_append_child(n, ch);
+                }
             }
+            if (sc.count > 0 && is_node_connected(n)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return js_undefined();
         }
         case DOM_PREPEND: {
             DomNode *first = n->first_child;
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
             for (int i = 0; i < argc; i++) {
                 DomNode *ch = arg_to_dom_node(vm, argv[i]);
-                if (ch) dom_insert_before(n, ch, first);
+                if (ch) {
+                    collect_unexecuted_scripts_rec(ch, &sc);
+                    dom_insert_before(n, ch, first);
+                }
             }
+            if (sc.count > 0 && is_node_connected(n)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return js_undefined();
         }
         case DOM_BEFORE: {
             if (!n->parent) return js_undefined();
+            DomNode *par = n->parent;
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
             for (int i = 0; i < argc; i++) {
                 DomNode *ch = arg_to_dom_node(vm, argv[i]);
-                if (ch) dom_insert_before(n->parent, ch, n);
+                if (ch) {
+                    collect_unexecuted_scripts_rec(ch, &sc);
+                    dom_insert_before(par, ch, n);
+                }
             }
+            if (sc.count > 0 && is_node_connected(par)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return js_undefined();
         }
         case DOM_AFTER: {
             if (!n->parent) return js_undefined();
+            DomNode *par = n->parent;
             DomNode *ref = n->next_sibling;
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
             for (int i = 0; i < argc; i++) {
                 DomNode *ch = arg_to_dom_node(vm, argv[i]);
-                if (ch) dom_insert_before(n->parent, ch, ref);
+                if (ch) {
+                    collect_unexecuted_scripts_rec(ch, &sc);
+                    dom_insert_before(par, ch, ref);
+                }
             }
+            if (sc.count > 0 && is_node_connected(par)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return js_undefined();
         }
         case DOM_REPLACE_WITH: {
@@ -1360,10 +1671,17 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
             if (!par) return js_undefined();
             DomNode *ref = n->next_sibling;
             dom_remove_child(par, n);
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
             for (int i = 0; i < argc; i++) {
                 DomNode *ch = arg_to_dom_node(vm, argv[i]);
-                if (ch) dom_insert_before(par, ch, ref);
+                if (ch) {
+                    collect_unexecuted_scripts_rec(ch, &sc);
+                    dom_insert_before(par, ch, ref);
+                }
             }
+            if (sc.count > 0 && is_node_connected(par)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return js_undefined();
         }
         case DOM_REPLACE_CHILDREN: {
@@ -1372,10 +1690,17 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
                 dom_remove_child(n, ch);
                 if (!dom_subtree_has_wrapper(ch)) dom_node_free(ch);
             }
+            DomNodeList sc;
+            dom_nodelist_init(&sc);
             for (int i = 0; i < argc; i++) {
                 DomNode *ch = arg_to_dom_node(vm, argv[i]);
-                if (ch) dom_append_child(n, ch);
+                if (ch) {
+                    collect_unexecuted_scripts_rec(ch, &sc);
+                    dom_append_child(n, ch);
+                }
             }
+            if (sc.count > 0 && is_node_connected(n)) exec_collected_scripts(vm, &sc);
+            dom_nodelist_free(&sc);
             return js_undefined();
         }
         case DOM_INSERT_ADJ_HTML: {
@@ -1391,17 +1716,22 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
                 JsStr *pos = js_to_str(vm, argv[0]);
                 DomNode *el = unwrap_node(argv[1]);
                 if (!pos || !el) return js_null();
+                DomNodeList sc;
+                dom_nodelist_init(&sc);
+                collect_unexecuted_scripts_rec(el, &sc);
+                bool ok = false;
                 if (tb_strcasecmp(pos->data, "beforebegin") == 0) {
-                    if (!n->parent || !dom_insert_before(n->parent, el, n)) return js_null();
+                    ok = (n->parent && dom_insert_before(n->parent, el, n));
                 } else if (tb_strcasecmp(pos->data, "afterbegin") == 0) {
-                    if (!dom_insert_before(n, el, n->first_child)) return js_null();
+                    ok = dom_insert_before(n, el, n->first_child);
                 } else if (tb_strcasecmp(pos->data, "beforeend") == 0) {
-                    if (!dom_append_child(n, el)) return js_null();
+                    ok = dom_append_child(n, el);
                 } else if (tb_strcasecmp(pos->data, "afterend") == 0) {
-                    if (!n->parent || !dom_insert_before(n->parent, el, n->next_sibling)) return js_null();
-                } else {
-                    return js_null();
+                    ok = (n->parent && dom_insert_before(n->parent, el, n->next_sibling));
                 }
+                if (!ok) { dom_nodelist_free(&sc); return js_null(); }
+                if (sc.count > 0 && is_node_connected(el)) exec_collected_scripts(vm, &sc);
+                dom_nodelist_free(&sc);
                 return argv[1];
             }
             return js_null();
@@ -1461,7 +1791,13 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
             if (argc >= 2) {
                 JsStr *nm = js_to_str(vm, argv[0]);
                 JsStr *vl = js_to_str(vm, argv[1]);
-                if (nm) dom_set_attr(n, nm->data, vl ? vl->data : "");
+                if (nm) {
+                    dom_set_attr(n, nm->data, vl ? vl->data : "");
+                    if (n->tag == TAG_SCRIPT && tb_strcasecmp(nm->data, "src") == 0 &&
+                        vl && vl->len > 0 && !n->script_executed && is_node_connected(n)) {
+                        exec_single_dynamic_script(vm, n);
+                    }
+                }
             }
             return js_undefined();
         }
@@ -1523,7 +1859,28 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
             return js_bool(true);
         }
         case DOM_CLICK: {
-            js_dispatch_dom_event(vm, n, "click", NULL, true);
+            int sp = vm->temp_sp;
+            js_temp_push(vm, this_val);
+            bool allow = js_dispatch_dom_event(vm, n, "click", NULL, true);
+            DomNode *live_n = unwrap_node(this_val);
+            if (allow && live_n && !dom_has_attr(live_n, "disabled")) {
+                if (live_n->tag == TAG_A) {
+                    const char *href = dom_get_attr(live_n, "href");
+                    if (href && *href && vm->on_navigate) {
+                        vm->on_navigate(vm->host_userdata, href, false);
+                    }
+                } else if (live_n->tag == TAG_INPUT) {
+                    const char *tp = dom_get_attr(live_n, "type");
+                    if (tp && tb_strcasecmp(tp, "checkbox") == 0) {
+                        dom_input_set_checked(live_n, !dom_input_get_checked(live_n));
+                        js_dispatch_dom_event(vm, live_n, "change", NULL, true);
+                    } else if (tp && tb_strcasecmp(tp, "radio") == 0) {
+                        dom_input_set_checked(live_n, true);
+                        js_dispatch_dom_event(vm, live_n, "change", NULL, true);
+                    }
+                }
+            }
+            vm->temp_sp = sp;
             return js_undefined();
         }
         case DOM_FOCUS_BLUR:
@@ -1532,6 +1889,30 @@ static JsVal fn_dom_method(JsVm *vm, JsVal this_val, int argc, const JsVal *argv
         case DOM_BLUR:
             if (vm->focused_node == n) vm->focused_node = NULL;
             return js_undefined();
+        case DOM_DIALOG_SHOW:
+        case DOM_DIALOG_SHOW_MODAL: {
+            dom_set_attr(n, "open", "");
+            if (vm->doc) {
+                vm->doc->dirty_style  = true;
+                vm->doc->dirty_layout = true;
+            }
+            return js_undefined();
+        }
+        case DOM_DIALOG_CLOSE: {
+            if (argc > 0 && argv[0].type != JS_UNDEFINED) {
+                JsStr *rv = js_to_str(vm, argv[0]);
+                if (rv) js_set_prop(vm, this_val, "returnValue", js_obj_val((JsObj *)rv));
+            }
+            if (dom_has_attr(n, "open")) {
+                dom_remove_attr(n, "open");
+                if (vm->doc) {
+                    vm->doc->dirty_style  = true;
+                    vm->doc->dirty_layout = true;
+                }
+                js_dispatch_dom_event(vm, n, "close", NULL, false);
+            }
+            return js_undefined();
+        }
         default:
             return js_undefined();
     }
@@ -1721,7 +2102,22 @@ bool js_dispatch_dom_event(JsVm *vm, DomNode *target, const char *type,
     js_set_prop(vm, ev_val, "defaultPrevented", js_bool(false));
     js_set_prop(vm, ev_val, "_stopped", js_bool(false));
     js_set_prop(vm, ev_val, "_stopImmediate", js_bool(false));
-    if (key_name) js_set_prop(vm, ev_val, "key", js_obj_val((JsObj *)js_str_cstr(vm, key_name)));
+    if (key_name) {
+        js_set_prop(vm, ev_val, "key", js_obj_val((JsObj *)js_str_cstr(vm, key_name)));
+        int kc = 0;
+        if (strcmp(key_name, "Enter") == 0) kc = 13;
+        else if (strcmp(key_name, "Escape") == 0) kc = 27;
+        else if (strcmp(key_name, "Backspace") == 0) kc = 8;
+        else if (strcmp(key_name, "Tab") == 0) kc = 9;
+        else if (strcmp(key_name, "Delete") == 0) kc = 46;
+        else if (strcmp(key_name, "ArrowUp") == 0) kc = 38;
+        else if (strcmp(key_name, "ArrowDown") == 0) kc = 40;
+        else if (strcmp(key_name, "ArrowLeft") == 0) kc = 37;
+        else if (strcmp(key_name, "ArrowRight") == 0) kc = 39;
+        else if (key_name[0] != '\0' && key_name[1] == '\0') kc = (unsigned char)tb_toupper(key_name[0]);
+        js_set_prop(vm, ev_val, "keyCode", js_num((double)kc));
+        js_set_prop(vm, ev_val, "which", js_num((double)kc));
+    }
     js_define_native(vm, ev, "preventDefault", fn_event_ctrl, EV_PREVENT_DEFAULT);
     js_define_native(vm, ev, "stopPropagation", fn_event_ctrl, EV_STOP_PROPAGATION);
     js_define_native(vm, ev, "stopImmediatePropagation", fn_event_ctrl, EV_STOP_IMMEDIATE);
@@ -2016,6 +2412,289 @@ static JsVal fn_fetch(JsVm *vm, JsVal this_val, int argc, const JsVal *argv, int
     return js_obj_val(js_promise_new(vm, 1, js_obj_val(ro)));
 }
 
+/* XMLHttpRequest constructor & methods */
+typedef enum {
+    XHR_CTOR = 0,
+    XHR_OPEN,
+    XHR_SET_HEADER,
+    XHR_SEND,
+    XHR_ABORT,
+    XHR_GET_HEADER,
+    XHR_GET_ALL_HEADERS,
+    XHR_OVERRIDE_MIME,
+    XHR_ADD_LISTENER,
+    XHR_REMOVE_LISTENER
+} JsXhrMagic;
+
+static void xhr_fire_event(JsVm *vm, JsVal xhr_val, const char *type) {
+    if (xhr_val.type != JS_OBJECT || !xhr_val.u.obj) return;
+    int sp = vm->temp_sp;
+    js_temp_push(vm, xhr_val);
+
+    vm->gc_pause++;
+    JsObj *ev = js_map_new(vm, vm->object_proto);
+    JsVal ev_val = js_obj_val(ev);
+    if (ev) {
+        js_set_prop(vm, ev_val, "type", js_obj_val((JsObj *)js_str_cstr(vm, type)));
+        js_set_prop(vm, ev_val, "target", xhr_val);
+        js_set_prop(vm, ev_val, "currentTarget", xhr_val);
+        js_define_native(vm, ev, "preventDefault", fn_event_ctrl, EV_PREVENT_DEFAULT);
+        js_define_native(vm, ev, "stopPropagation", fn_event_ctrl, EV_STOP_PROPAGATION);
+    }
+    vm->gc_pause--;
+    js_temp_push(vm, ev_val);
+
+    char on_prop[40];
+    snprintf(on_prop, sizeof(on_prop), "on%s", type);
+    JsVal handler = js_get_prop(vm, xhr_val, on_prop);
+    if (handler.type == JS_OBJECT && handler.u.obj &&
+        (handler.u.obj->obj_type == OBJ_FUNC || handler.u.obj->obj_type == OBJ_NATIVE_FN)) {
+        js_temp_push(vm, handler);
+        vm->steps = 0;
+        js_call(vm, handler, xhr_val, 1, &ev_val);
+        if (vm->has_thrown) {
+            vm->has_thrown = false;
+            vm->thrown_val = js_undefined();
+        }
+    }
+
+    JsVal ls_arr = js_get_prop(vm, xhr_val, "_listeners");
+    if (ls_arr.type == JS_OBJECT && ls_arr.u.obj && ls_arr.u.obj->obj_type == OBJ_ARRAY) {
+        JsArrObj *arr = (JsArrObj *)ls_arr.u.obj;
+        uint32_t len = arr->len;
+        for (uint32_t i = 0; i < len && i < arr->len; i++) {
+            JsVal item = arr->items[i];
+            if (item.type != JS_OBJECT || !item.u.obj) continue;
+            JsStr *tp = js_to_str(vm, js_get_prop(vm, item, "type"));
+            JsVal fn  = js_get_prop(vm, item, "fn");
+            if (tp && strcmp(tp->data, type) == 0 && fn.type == JS_OBJECT && fn.u.obj &&
+                (fn.u.obj->obj_type == OBJ_FUNC || fn.u.obj->obj_type == OBJ_NATIVE_FN)) {
+                int lsp = vm->temp_sp;
+                js_temp_push(vm, fn);
+                vm->steps = 0;
+                js_call(vm, fn, xhr_val, 1, &ev_val);
+                if (vm->has_thrown) {
+                    vm->has_thrown = false;
+                    vm->thrown_val = js_undefined();
+                }
+                vm->temp_sp = lsp;
+            }
+        }
+    }
+    js_drain_microtasks(vm);
+    vm->temp_sp = sp;
+}
+
+static JsVal fn_xhr(JsVm *vm, JsVal this_val, int argc, const JsVal *argv, int magic) {
+    if (magic == XHR_CTOR) {
+        JsVal ctor_v  = js_get_prop(vm, js_obj_val(vm->global_obj), "XMLHttpRequest");
+        JsVal proto_v = js_get_prop(vm, ctor_v, "prototype");
+        JsObj *proto  = (proto_v.type == JS_OBJECT && proto_v.u.obj) ? proto_v.u.obj : vm->object_proto;
+        vm->gc_pause++;
+        JsObj *xhr = js_map_new(vm, proto);
+        JsVal xv   = js_obj_val(xhr);
+        if (xhr) {
+            js_set_prop(vm, xv, "readyState", js_num(0));
+            js_set_prop(vm, xv, "status", js_num(0));
+            js_set_prop(vm, xv, "statusText", js_obj_val((JsObj *)js_str_cstr(vm, "")));
+            js_set_prop(vm, xv, "responseText", js_obj_val((JsObj *)js_str_cstr(vm, "")));
+            js_set_prop(vm, xv, "response", js_obj_val((JsObj *)js_str_cstr(vm, "")));
+            js_set_prop(vm, xv, "responseURL", js_obj_val((JsObj *)js_str_cstr(vm, "")));
+            js_set_prop(vm, xv, "responseType", js_obj_val((JsObj *)js_str_cstr(vm, "")));
+            js_set_prop(vm, xv, "timeout", js_num(0));
+            js_set_prop(vm, xv, "withCredentials", js_bool(false));
+            js_set_prop(vm, xv, "onreadystatechange", js_null());
+            js_set_prop(vm, xv, "onload", js_null());
+            js_set_prop(vm, xv, "onerror", js_null());
+            js_set_prop(vm, xv, "onloadend", js_null());
+            js_set_prop(vm, xv, "onabort", js_null());
+            js_set_prop(vm, xv, "ontimeout", js_null());
+            js_set_prop(vm, xv, "_headers", js_obj_val(js_map_new(vm, NULL)));
+            js_set_prop(vm, xv, "_listeners", js_obj_val(js_arr_new(vm, 4)));
+        }
+        vm->gc_pause--;
+        return xv;
+    }
+
+    if (this_val.type != JS_OBJECT || !this_val.u.obj) return js_undefined();
+
+    switch (magic) {
+        case XHR_OPEN: {
+            JsStr *ms = argc > 0 ? js_to_str(vm, argv[0]) : js_str_cstr(vm, "GET");
+            JsStr *us = argc > 1 ? js_to_str(vm, argv[1]) : js_str_cstr(vm, "");
+            js_set_prop(vm, this_val, "_method", js_obj_val((JsObj *)ms));
+            js_set_prop(vm, this_val, "_url", js_obj_val((JsObj *)us));
+            js_set_prop(vm, this_val, "readyState", js_num(1));
+            xhr_fire_event(vm, this_val, "readystatechange");
+            return js_undefined();
+        }
+        case XHR_SET_HEADER: {
+            if (argc >= 2) {
+                JsVal hdrs = js_get_prop(vm, this_val, "_headers");
+                JsStr *ks  = js_to_str(vm, argv[0]);
+                JsStr *vs  = js_to_str(vm, argv[1]);
+                if (hdrs.type == JS_OBJECT && hdrs.u.obj && ks && vs) {
+                    js_set_prop(vm, hdrs, ks->data, js_obj_val((JsObj *)vs));
+                }
+            }
+            return js_undefined();
+        }
+        case XHR_SEND: {
+            int sp = vm->temp_sp;
+            js_temp_push(vm, this_val);
+            JsStr *ms = js_to_str(vm, js_get_prop(vm, this_val, "_method"));
+            JsStr *us = js_to_str(vm, js_get_prop(vm, this_val, "_url"));
+            JsStr *bs = (argc > 0 && argv[0].type != JS_UNDEFINED && argv[0].type != JS_NULL)
+                            ? js_to_str(vm, argv[0])
+                            : NULL;
+            if (ms) js_temp_push(vm, js_obj_val((JsObj *)ms));
+            if (us) js_temp_push(vm, js_obj_val((JsObj *)us));
+            if (bs) js_temp_push(vm, js_obj_val((JsObj *)bs));
+
+            TbBuf hdr_buf;
+            tb_buf_init(&hdr_buf);
+            char ct_buf[128] = "";
+            JsVal hdrs = js_get_prop(vm, this_val, "_headers");
+            if (hdrs.type == JS_OBJECT && hdrs.u.obj && hdrs.u.obj->obj_type == OBJ_OBJECT) {
+                JsMapObj *hm = (JsMapObj *)hdrs.u.obj;
+                for (uint32_t i = 0; i < hm->count; i++) {
+                    const char *hk = hm->props[i].key->data;
+                    if (!hk || hk[0] == '\x01') continue;
+                    JsStr *hvs = js_to_str(vm, hm->props[i].val);
+                    const char *hv_c = hvs ? hvs->data : "";
+                    if (tb_strcasecmp(hk, "content-type") == 0) {
+                        snprintf(ct_buf, sizeof(ct_buf), "%s", hv_c);
+                    } else {
+                        tb_buf_printf(&hdr_buf, "%s: %s\r\n", hk, hv_c);
+                    }
+                }
+            }
+
+            const char *saved_hdrs = vm->fetch_extra_headers;
+            const char *saved_ct   = vm->fetch_content_type;
+            vm->fetch_extra_headers = hdr_buf.len > 0 ? hdr_buf.data : NULL;
+            vm->fetch_content_type  = ct_buf[0] != '\0' ? ct_buf : NULL;
+
+            int status = 0;
+            char *text = NULL;
+            bool ok = vm->on_fetch ? vm->on_fetch(vm->host_userdata,
+                                                  us ? us->data : "",
+                                                  ms ? ms->data : "GET",
+                                                  bs ? bs->data : NULL,
+                                                  &status, &text)
+                                   : false;
+
+            vm->fetch_extra_headers = saved_hdrs;
+            vm->fetch_content_type  = saved_ct;
+            tb_buf_free(&hdr_buf);
+
+            vm->gc_pause++;
+            JsStr *resp_s = js_str_cstr(vm, (ok && text) ? text : "");
+            tb_free(text);
+            js_set_prop(vm, this_val, "readyState", js_num(4));
+            js_set_prop(vm, this_val, "status", js_num((double)(ok ? status : 0)));
+            js_set_prop(vm, this_val, "statusText",
+                        js_obj_val((JsObj *)js_str_cstr(vm, (ok && status >= 200 && status < 300) ? "OK" : "")));
+            js_set_prop(vm, this_val, "responseText", js_obj_val((JsObj *)resp_s));
+            js_set_prop(vm, this_val, "responseURL", js_obj_val((JsObj *)(us ? us : js_str_cstr(vm, ""))));
+            vm->gc_pause--;
+
+            JsStr *rt = js_to_str(vm, js_get_prop(vm, this_val, "responseType"));
+            if (rt && strcmp(rt->data, "json") == 0 && ok && resp_s && resp_s->len > 0) {
+                JsVal json_obj = js_get_prop(vm, js_obj_val(vm->global_obj), "JSON");
+                JsVal parse_fn = js_get_prop(vm, json_obj, "parse");
+                JsVal rarg     = js_obj_val((JsObj *)resp_s);
+                JsVal parsed   = js_call(vm, parse_fn, json_obj, 1, &rarg);
+                if (vm->has_thrown) {
+                    vm->has_thrown = false;
+                    vm->thrown_val = js_undefined();
+                    js_set_prop(vm, this_val, "response", js_null());
+                } else {
+                    js_set_prop(vm, this_val, "response", parsed);
+                }
+            } else {
+                js_set_prop(vm, this_val, "response", js_obj_val((JsObj *)resp_s));
+            }
+
+            xhr_fire_event(vm, this_val, "readystatechange");
+            xhr_fire_event(vm, this_val, ok ? "load" : "error");
+            xhr_fire_event(vm, this_val, "loadend");
+            vm->temp_sp = sp;
+            return js_undefined();
+        }
+        case XHR_ABORT:
+            js_set_prop(vm, this_val, "readyState", js_num(0));
+            xhr_fire_event(vm, this_val, "abort");
+            return js_undefined();
+        case XHR_GET_HEADER:
+            return js_null();
+        case XHR_GET_ALL_HEADERS:
+            return js_obj_val((JsObj *)js_str_cstr(vm, ""));
+        case XHR_OVERRIDE_MIME:
+            return js_undefined();
+        case XHR_ADD_LISTENER: {
+            if (argc >= 2 && argv[1].type == JS_OBJECT && argv[1].u.obj) {
+                JsStr *tp = js_to_str(vm, argv[0]);
+                JsVal ls_arr = js_get_prop(vm, this_val, "_listeners");
+                if (tp && ls_arr.type == JS_OBJECT && ls_arr.u.obj && ls_arr.u.obj->obj_type == OBJ_ARRAY) {
+                    vm->gc_pause++;
+                    JsObj *entry = js_map_new(vm, NULL);
+                    if (entry) {
+                        js_set_prop(vm, js_obj_val(entry), "type", js_obj_val((JsObj *)tp));
+                        js_set_prop(vm, js_obj_val(entry), "fn", argv[1]);
+                        js_arr_push(vm, ls_arr.u.obj, js_obj_val(entry));
+                    }
+                    vm->gc_pause--;
+                }
+            }
+            return js_undefined();
+        }
+        case XHR_REMOVE_LISTENER: {
+            if (argc >= 2 && argv[1].type == JS_OBJECT && argv[1].u.obj) {
+                JsStr *tp = js_to_str(vm, argv[0]);
+                JsVal ls_arr = js_get_prop(vm, this_val, "_listeners");
+                if (tp && ls_arr.type == JS_OBJECT && ls_arr.u.obj && ls_arr.u.obj->obj_type == OBJ_ARRAY) {
+                    JsArrObj *arr = (JsArrObj *)ls_arr.u.obj;
+                    for (uint32_t i = 0; i < arr->len; i++) {
+                        JsVal item = arr->items[i];
+                        if (item.type != JS_OBJECT || !item.u.obj) continue;
+                        JsStr *itp = js_to_str(vm, js_get_prop(vm, item, "type"));
+                        JsVal ifn  = js_get_prop(vm, item, "fn");
+                        if (itp && strcmp(itp->data, tp->data) == 0 && js_strict_eq(ifn, argv[1])) {
+                            for (uint32_t j = i; j + 1 < arr->len; j++) arr->items[j] = arr->items[j + 1];
+                            arr->len--;
+                            break;
+                        }
+                    }
+                }
+            }
+            return js_undefined();
+        }
+        default:
+            return js_undefined();
+    }
+}
+
+static JsVal fn_dom_illegal_ctor(JsVm *vm, JsVal this_val, int argc, const JsVal *argv, int magic) {
+    (void)this_val; (void)argc; (void)argv; (void)magic;
+    js_throw_str(vm, "TypeError: Illegal constructor");
+    return js_undefined();
+}
+
+static void define_dom_interface(JsVm *vm, JsObj *global, const char *name, JsObj *proto, bool add_node_consts) {
+    JsObj *ctor = js_native_fn_new(vm, name, fn_dom_illegal_ctor, 0);
+    if (!ctor) return;
+    js_set_prop(vm, js_obj_val(ctor), "prototype", js_obj_val(proto));
+    if (add_node_consts) {
+        js_set_prop(vm, js_obj_val(ctor), "ELEMENT_NODE", js_num(1));
+        js_set_prop(vm, js_obj_val(ctor), "TEXT_NODE", js_num(3));
+        js_set_prop(vm, js_obj_val(ctor), "COMMENT_NODE", js_num(8));
+        js_set_prop(vm, js_obj_val(ctor), "DOCUMENT_NODE", js_num(9));
+        js_set_prop(vm, js_obj_val(ctor), "DOCUMENT_FRAGMENT_NODE", js_num(11));
+    }
+    js_set_prop(vm, js_obj_val(global), name, js_obj_val(ctor));
+}
+
 bool js_step_next_timer(JsVm *vm) {
     if (!vm) return false;
     int best = -1;
@@ -2171,10 +2850,26 @@ void js_bind_document(JsVm *vm, DomDocument *doc, const char *url) {
     js_define_native(vm, ep, "click", fn_dom_method, DOM_CLICK);
     js_define_native(vm, ep, "focus", fn_dom_method, DOM_FOCUS_BLUR);
     js_define_native(vm, ep, "blur", fn_dom_method, DOM_BLUR);
+    js_define_native(vm, ep, "show", fn_dom_method, DOM_DIALOG_SHOW);
+    js_define_native(vm, ep, "showModal", fn_dom_method, DOM_DIALOG_SHOW_MODAL);
+    js_define_native(vm, ep, "close", fn_dom_method, DOM_DIALOG_CLOSE);
     js_define_native(vm, ep, "querySelector", fn_dom_method, DOM_QUERY_SELECTOR);
     js_define_native(vm, ep, "querySelectorAll", fn_dom_method, DOM_QUERY_SELECTOR_ALL);
     js_define_native(vm, ep, "getElementsByTagName", fn_dom_method, DOM_GET_ELEMENTS_BY_TAG_NAME);
     js_define_native(vm, ep, "getElementsByClassName", fn_dom_method, DOM_GET_ELEMENTS_BY_CLASS_NAME);
+    js_set_prop(vm, js_obj_val(ep), "ELEMENT_NODE", js_num(1));
+    js_set_prop(vm, js_obj_val(ep), "TEXT_NODE", js_num(3));
+    js_set_prop(vm, js_obj_val(ep), "COMMENT_NODE", js_num(8));
+    js_set_prop(vm, js_obj_val(ep), "DOCUMENT_NODE", js_num(9));
+    js_set_prop(vm, js_obj_val(ep), "DOCUMENT_FRAGMENT_NODE", js_num(11));
+
+    /* Standard DOM Interface constructors (Element.prototype, Node, el instanceof Element, etc.) */
+    define_dom_interface(vm, g, "Node", ep, true);
+    define_dom_interface(vm, g, "Element", ep, false);
+    define_dom_interface(vm, g, "HTMLElement", ep, false);
+    define_dom_interface(vm, g, "HTMLDialogElement", ep, false);
+    define_dom_interface(vm, g, "Document", ep, false);
+    define_dom_interface(vm, g, "HTMLDocument", ep, false);
 
     /* document object */
     JsMapObj *dobj = (JsMapObj *)js_map_new(vm, ep);
@@ -2208,6 +2903,31 @@ void js_bind_document(JsVm *vm, DomDocument *doc, const char *url) {
     js_define_native(vm, g, "scrollTo", fn_window_api, WIN_SCROLL_TO);
     js_define_native(vm, g, "scrollBy", fn_window_api, WIN_SCROLL_TO);
     js_define_native(vm, g, "fetch", fn_fetch, 0);
+    js_set_prop(vm, js_obj_val(g), "devicePixelRatio", js_num(1));
+
+    /* XMLHttpRequest */
+    JsObj *xhr_proto = js_map_new(vm, vm->object_proto);
+    JsObj *xhr_ctor  = js_native_fn_new(vm, "XMLHttpRequest", fn_xhr, XHR_CTOR);
+    if (xhr_proto && xhr_ctor) {
+        js_define_native(vm, xhr_proto, "open", fn_xhr, XHR_OPEN);
+        js_define_native(vm, xhr_proto, "setRequestHeader", fn_xhr, XHR_SET_HEADER);
+        js_define_native(vm, xhr_proto, "send", fn_xhr, XHR_SEND);
+        js_define_native(vm, xhr_proto, "abort", fn_xhr, XHR_ABORT);
+        js_define_native(vm, xhr_proto, "getResponseHeader", fn_xhr, XHR_GET_HEADER);
+        js_define_native(vm, xhr_proto, "getAllResponseHeaders", fn_xhr, XHR_GET_ALL_HEADERS);
+        js_define_native(vm, xhr_proto, "overrideMimeType", fn_xhr, XHR_OVERRIDE_MIME);
+        js_define_native(vm, xhr_proto, "addEventListener", fn_xhr, XHR_ADD_LISTENER);
+        js_define_native(vm, xhr_proto, "removeEventListener", fn_xhr, XHR_REMOVE_LISTENER);
+        static const char *const XHR_STATES[5] = {
+            "UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"
+        };
+        for (int s = 0; s < 5; s++) {
+            js_set_prop(vm, js_obj_val(xhr_proto), XHR_STATES[s], js_num((double)s));
+            js_set_prop(vm, js_obj_val(xhr_ctor), XHR_STATES[s], js_num((double)s));
+        }
+        js_set_prop(vm, js_obj_val(xhr_ctor), "prototype", js_obj_val(xhr_proto));
+        js_set_prop(vm, js_obj_val(g), "XMLHttpRequest", js_obj_val(xhr_ctor));
+    }
     js_define_native(vm, g, "addEventListener", fn_dom_method, DOM_ADD_EVENT_LISTENER);
     js_define_native(vm, g, "removeEventListener", fn_dom_method, DOM_REMOVE_EVENT_LISTENER);
     js_define_native(vm, g, "dispatchEvent", fn_dom_method, DOM_DISPATCH_EVENT);

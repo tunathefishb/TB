@@ -69,6 +69,7 @@ static const TbTestEntry TEST_SUITES[] = {
     { "dns",         "net",    test_direct_dns_subsystem },
     { "crypto_x509", "tls",    test_crypto_and_x509_subsystem },
     { "tls13",       "tls",    test_live_tls13_https },
+    { "large_dom",   "engine", test_elastic_large_dom },
 };
 
 int main(int argc, char **argv) {

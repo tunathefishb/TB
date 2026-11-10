@@ -398,8 +398,9 @@ static void build_http_request(TbBuf *req, const TbUrl *u, bool is_https,
     if (default_port) tb_buf_printf(req, "Host: %s%s%s\r\n", lb, u->host, rb);
     else              tb_buf_printf(req, "Host: %s%s%s:%d\r\n", lb, u->host, rb, u->port);
     tb_buf_append_cstr(req,
-                       "User-Agent: TB/2.0 (Linux; TUI; TinyJS; Zero-Deps)\r\n"
+                       "User-Agent: TB/2.0 (+https://github.com/tinybrowser/tb; Linux; TUI)\r\n"
                        "Accept: text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.8\r\n"
+                       "Accept-Language: en-US,en;q=0.9\r\n"
                        "Accept-Encoding: gzip, deflate\r\n"
                        "Connection: close\r\n");
     char cookie_hdr[1024];

@@ -322,6 +322,118 @@ void test_dom_and_css(void) {
     layout_free(&gldoc);
     dom_doc_free(gdoc);
 
+    /* Modern HTML5/CSS/DOM Engine Verification:
+     * - <dialog> hidden when closed, visible with [open], showModal()/close()
+     * - visibility:hidden (with visibility:visible child override)
+     * - max-height:0; overflow:hidden collapsed containers
+     * - opacity:0; position:absolute hidden checkbox vs visible opacity:0 <select>
+     * - sr-only 1px clipped text hiding
+     * - Multi-line <button> single-line label normalization
+     * - <select> selected <option> display text + select.options / selectedIndex
+     * - <li><div>...</div></li> inline bullet alignment
+     * - Global DOM constructors (Node, Element, HTMLElement, HTMLDialogElement) & 'oninput' in document */
+    const char *mod2_html =
+        "<!DOCTYPE html><html><head><style>"
+        "  .vis-hide { visibility: hidden; }"
+        "  .vis-show { visibility: visible; }"
+        "  .collapsed { max-height: 0; overflow: hidden; }"
+        "  .chk-overlay { opacity: 0; position: absolute; }"
+        "  .sel-overlay { opacity: 0; position: absolute; }"
+        "  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(1px, 1px, 1px, 1px); }"
+        "</style></head><body>"
+        "<dialog id='dlg-closed'>SecretModalText</dialog>"
+        "<dialog id='dlg-open' open>VisibleOpenDialog</dialog>"
+        "<div class='vis-hide'>GhostParent<span class='vis-show'>VisibleChild</span></div>"
+        "<div class='collapsed'>CollapsedAccordionBody</div>"
+        "<input type='checkbox' id='ov-chk' class='chk-overlay'>"
+        "<select id='lang-sel' class='sel-overlay'>"
+        "  <option value='en'>English</option>"
+        "  <option value='fr' selected>Fran\xc3\xa7""ais</option>"
+        "  <option value='de'>Deutsch</option>"
+        "</select>"
+        "<span class='sr-only'>ScreenReaderOnlyLabel</span>"
+        "<button id='search-btn'>\n  <span class='sr-only'>Icon</span>\n  Search\n</button>"
+        "<ul><li><div>BulletItemOne</div></li></ul>"
+        "</body></html>";
+
+    DomDocument *m2doc = dom_parse_html(mod2_html, strlen(mod2_html));
+    ASSERT_TRUE(m2doc != NULL, "Parse modern visibility, <dialog>, <select>, & <button> HTML");
+    LayoutDoc m2ldoc;
+    layout_init(&m2ldoc);
+    layout_build(&m2ldoc, m2doc, 92, NULL, 0);
+
+    TbBuf m2dump;
+    tb_buf_init(&m2dump);
+    layout_render_document(&m2ldoc, false, &m2dump);
+    ASSERT_TRUE(m2dump.data != NULL, "Render modern HTML5 visibility layout");
+    if (m2dump.data) {
+        ASSERT_TRUE(strstr(m2dump.data, "SecretModalText") == NULL,
+                    "Closed <dialog> is hidden by UA stylesheet");
+        ASSERT_TRUE(strstr(m2dump.data, "VisibleOpenDialog") != NULL,
+                    "<dialog open> renders visibly");
+        ASSERT_TRUE(strstr(m2dump.data, "GhostParent") == NULL &&
+                    strstr(m2dump.data, "VisibleChild") != NULL,
+                    "visibility:hidden hides parent text while visibility:visible child still renders");
+        ASSERT_TRUE(strstr(m2dump.data, "CollapsedAccordionBody") == NULL,
+                    "max-height:0 + overflow:hidden collapses container from layout");
+        ASSERT_TRUE(strstr(m2dump.data, "[ ]") == NULL && strstr(m2dump.data, "[x]") == NULL,
+                    "opacity:0 + position:absolute hides CSS toggle checkbox");
+        ASSERT_TRUE(strstr(m2dump.data, "Fran\xc3\xa7""ais") != NULL,
+                    "opacity:0 <select> remains visible and displays selected <option> label");
+        ASSERT_TRUE(strstr(m2dump.data, "ScreenReaderOnlyLabel") == NULL,
+                    "1px clipped sr-only element is hidden");
+        ASSERT_TRUE(strstr(m2dump.data, "[ Search ]") != NULL,
+                    "Multi-line <button> with sr-only icon normalizes to single-line [ Search ]");
+        ASSERT_TRUE(strstr(m2dump.data, "\xe2\x80\xa2 BulletItemOne") != NULL,
+                    "<li><div>BulletItemOne</div></li> renders inline with bullet marker");
+    }
+    tb_buf_free(&m2dump);
+
+    JsVm *m2vm = js_vm_new();
+    js_bind_document(m2vm, m2doc, "https://example.org/");
+    const char *m2_js =
+        "const dlg = document.getElementById('dlg-closed');\n"
+        "const wasOpen = dlg.open;\n"
+        "dlg.showModal();\n"
+        "const afterShow = dlg.open && dlg.hasAttribute('open');\n"
+        "dlg.close();\n"
+        "const afterClose = !dlg.open && !dlg.hasAttribute('open');\n"
+        "const sel = document.getElementById('lang-sel');\n"
+        "const initIdx = sel.selectedIndex;\n"
+        "const optLen = sel.options.length;\n"
+        "sel.selectedIndex = 2;\n"
+        "const afterIdx = sel.value + ':' + sel.options[2].selected;\n"
+        "let undefThrew = false;\n"
+        "try { void someCompletelyUndeclaredIdentifierXYZ; } catch (e) { undefThrew = String(e).indexOf('ReferenceError') === 0; }\n"
+        "JSON.stringify({\n"
+        "  wasOpen, afterShow, afterClose,\n"
+        "  initIdx, optLen, afterIdx,\n"
+        "  isElem: sel instanceof Element && sel instanceof HTMLElement && sel instanceof Node,\n"
+        "  isDlg: dlg instanceof HTMLDialogElement && dlg instanceof Element,\n"
+        "  nodeConst: Node.ELEMENT_NODE === 1 && Node.TEXT_NODE === 3,\n"
+        "  hasMatches: typeof Element.prototype.matches === 'function',\n"
+        "  hasOninput: ('oninput' in document) && ('onclick' in sel),\n"
+        "  noGhostGlobal: !('someCompletelyUndeclaredIdentifierXYZ' in window),\n"
+        "  undefThrew\n"
+        "});";
+    JsVal m2res = js_undefined();
+    bool m2ok = js_eval(m2vm, m2_js, strlen(m2_js), &m2res);
+    ASSERT_TRUE(m2ok && m2res.type == JS_OBJECT && m2res.u.obj->obj_type == OBJ_STRING,
+                "HTMLDialogElement, HTMLSelectElement, Element/Node globals, & IDL 'in' check evaluate cleanly");
+    if (m2ok && m2res.type == JS_OBJECT && m2res.u.obj->obj_type == OBJ_STRING) {
+        const char *got = ((JsStr *)m2res.u.obj)->data;
+        const char *exp =
+            "{\"wasOpen\":false,\"afterShow\":true,\"afterClose\":true,"
+            "\"initIdx\":1,\"optLen\":3,\"afterIdx\":\"de:true\","
+            "\"isElem\":true,\"isDlg\":true,\"nodeConst\":true,"
+            "\"hasMatches\":true,\"hasOninput\":true,\"noGhostGlobal\":true,\"undefThrew\":true}";
+        ASSERT_STR_EQ(got, exp, "Exact HTMLDialogElement, select.options/selectedIndex, instanceof Element/Node, & 'oninput' in document");
+    }
+
+    js_vm_free(m2vm);
+    layout_free(&m2ldoc);
+    dom_doc_free(m2doc);
+
     TbMemStats mst;
     tb_mem_stats(&mst);
     ASSERT_TRUE(mst.heap_live == 0,
@@ -484,5 +596,147 @@ void test_browser_lifecycle(void) {
     ASSERT_TRUE(strstr(b.current_url, "index.html?q=c11&btnI=I%27m+Feeling+Lucky&iflsig=AL9hbdg") != NULL,
                 "Clicking btnI with q='c11' enabled hidden iflsig in onclick and serialized btnI + iflsig");
 
+    /* 5. Modern Interactive Controls:
+     *    - <label for='chk'> toggling CSS-hidden checkbox + :checked sibling menu
+     *    - tb_browser_select_set_option() updating <select> & firing change
+     *    - Live <input> editing syncing document.activeElement + keydown/input/keyup + ArrowDown + el.click()
+     *    - Same-document #fragment jump (with percent-decoding) & Back restoring scroll_y without reload */
+    ASSERT_TRUE(tb_browser_navigate(&b, "about:blank", true), "Navigate to about:blank for interactive test");
+    ASSERT_TRUE(tb_browser_eval_repl(&b,
+        "window._navCanary = 42;"
+        "window._selChanges = '';"
+        "window._keyLog = [];"
+        "document.body.innerHTML = `"
+        "<style>"
+        "  #nav-chk { opacity: 0; position: absolute; }"
+        "  #nav-menu { display: none; }"
+        "  #nav-chk:checked ~ #nav-menu { display: block; }"
+        "</style>"
+        "<input type='checkbox' id='nav-chk'>"
+        "<label id='nav-lbl' for='nav-chk'>Toggle Menu</label>"
+        "<div id='nav-menu'>ExpandedDrawerItem</div>"
+        "<select id='pick-lang'>"
+        "  <option value='en'>English</option>"
+        "  <option value='ja'>Japanese</option>"
+        "  <option value='es'>Spanish</option>"
+        "</select>"
+        "<input id='typeahead' value=''>"
+        "<div id='suggest'><a id='sug-link' href='#Sec_%22Target%22'>JumpToTarget</a></div>"
+        "<div style='margin-top: 600px;'>Spacer</div>"
+        "<p>` + 'Line<br>'.repeat(60) + `</p>"
+        "<h2 id='Sec_\"Target\"'>Reached Target Heading</h2>`;"
+        "document.getElementById('pick-lang').addEventListener('change', function(e){"
+        "  window._selChanges = this.value;"
+        "});"
+        "const ta = document.getElementById('typeahead');"
+        "ta.addEventListener('keydown', function(e){"
+        "  window._keyLog.push('kd:' + e.key + ':' + e.keyCode + ':' + (document.activeElement === ta));"
+        "  if (e.keyCode === 40) { e.preventDefault(); document.getElementById('sug-link').click(); }"
+        "});"
+        "ta.addEventListener('input', function(){"
+        "  window._keyLog.push('in:' + ta.value + ':' + (document.activeElement === ta));"
+        "});"),
+        "Set up <label for>, <select>, typeahead <input>, and tall #fragment target");
+
+    tb_browser_relayout_if_needed(&b, true);
+    TbBuf pbuf;
+    tb_buf_init(&pbuf);
+    layout_render_document(&b.layout, false, &pbuf);
+    ASSERT_TRUE(pbuf.data && strstr(pbuf.data, "ExpandedDrawerItem") == NULL,
+                "Drawer hidden before clicking <label for='nav-chk'>");
+    tb_buf_free(&pbuf);
+
+    DomNode *nav_lbl = dom_get_element_by_id(b.doc->root, "nav-lbl");
+    int lbl_hit = layout_find_node_hit(&b.layout, nav_lbl);
+    ASSERT_TRUE(lbl_hit >= 0, "<label for='nav-chk'> receives a clickable HitBox");
+    tb_browser_activate_hit(&b, lbl_hit);
+    tb_buf_init(&pbuf);
+    layout_render_document(&b.layout, false, &pbuf);
+    ASSERT_TRUE(pbuf.data && strstr(pbuf.data, "ExpandedDrawerItem") != NULL,
+                "Activating <label for='nav-chk'> toggled hidden checkbox and revealed :checked ~ #nav-menu");
+    tb_buf_free(&pbuf);
+
+    DomNode *pick_sel = dom_get_element_by_id(b.doc->root, "pick-lang");
+    DomNode *es_opt   = dom_query_selector(pick_sel, "option[value='es']");
+    tb_browser_select_set_option(&b, pick_sel, es_opt);
+    JsVal sel_ev = js_undefined();
+    ASSERT_TRUE(js_eval(b.vm, "window._selChanges", 18, &sel_ev) &&
+                sel_ev.type == JS_OBJECT && sel_ev.u.obj->obj_type == OBJ_STRING &&
+                strcmp(((JsStr *)sel_ev.u.obj)->data, "es") == 0,
+                "tb_browser_select_set_option selected option and fired 'change' event");
+
+    /* Activate #typeahead input, type 'C', then press ArrowDown -> triggers sug-link.click() -> jumps to #Sec_"Target"! */
+    DomNode *ta_node = dom_get_element_by_id(b.doc->root, "typeahead");
+    int ta_hit = layout_find_node_hit(&b.layout, ta_node);
+    ASSERT_TRUE(ta_hit >= 0 && b.scroll_y == 0, "Locate #typeahead at top of page (scroll_y == 0)");
+    tb_browser_activate_hit(&b, ta_hit);
+    tb_browser_edit_key(&b, 'C', TB_EDIT_NONE);
+    tb_browser_edit_key(&b, 0, TB_EDIT_DOWN);
+
+    ASSERT_TRUE(b.scroll_y > 30,
+                "ArrowDown in typeahead triggered sug-link.click() -> same-doc jump to percent-decoded <h2 id='Sec_\"Target\"'>");
+    JsVal canary_v = js_undefined();
+    ASSERT_TRUE(js_eval(b.vm, "window._navCanary + '|' + window._keyLog.join(',')", 50, &canary_v) &&
+                canary_v.type == JS_OBJECT && canary_v.u.obj->obj_type == OBJ_STRING,
+                "Same-document #fragment jump preserved live JS VM state without reloading");
+    if (canary_v.type == JS_OBJECT && canary_v.u.obj->obj_type == OBJ_STRING) {
+        ASSERT_STR_EQ(((JsStr *)canary_v.u.obj)->data,
+                      "42|kd:C:67:true,in:C:true,kd:ArrowDown:40:true",
+                      "Exact activeElement===input, keyCode 67 & 40, and preserved JS state across #fragment jump");
+    }
+
+    ASSERT_TRUE(tb_browser_back(&b) && b.scroll_y == 0,
+                "History Back after same-document #fragment jump restored scroll_y == 0 in-place");
+
     tb_browser_free(&b);
+}
+
+/* ── Test 15: >20,000-Node Giant DOM + Elastic Heap Growth & Shrink-Back ── */
+void test_elastic_large_dom(void) {
+    printf("[15/15] Testing >22,000-node giant HTML5 DOM & elastic heap expand/shrink...\n");
+
+    /* Set a tight 2 MB soft cap with elastic growth up to 64 MB */
+    size_t soft_cap = 2U * 1024U * 1024U;
+    tb_mem_set_limit(soft_cap);
+    tb_mem_set_elastic(true, TB_ELASTIC_HEAP_MAX);
+
+    TbBuf big_html;
+    tb_buf_init(&big_html);
+    tb_buf_append_cstr(&big_html, "<!DOCTYPE html><html><body><h1>Encyclopedia Scale Test</h1><ul>");
+    for (int i = 0; i < 7500; i++) {
+        tb_buf_printf(&big_html, "<li><a href='#s%d'>Sec %d</a> <span>Text</span></li>", i, i);
+    }
+    tb_buf_append_cstr(&big_html, "</ul><p id='tail-marker'>COMPLETE_GIANT_RENDER_OK</p></body></html>");
+
+    DomDocument *doc = dom_parse_html(big_html.data, big_html.len);
+    tb_buf_free(&big_html);
+    ASSERT_TRUE(doc != NULL && doc->node_count > 22000,
+                "Parsed >22,000 DOM nodes without hitting old 16,384 node cap");
+
+    LayoutDoc ldoc;
+    layout_init(&ldoc);
+    layout_build(&ldoc, doc, 92, NULL, 0);
+
+    TbMemStats mid_ms;
+    tb_mem_stats(&mid_ms);
+    ASSERT_TRUE(mid_ms.heap_limit > soft_cap,
+                "Elastic allocator automatically expanded heap ceiling above 2 MB soft cap for giant page");
+
+    DomNode *tail = doc ? dom_get_element_by_id(doc->root, "tail-marker") : NULL;
+    ASSERT_TRUE(tail != NULL && tail->box_y > 7000,
+                "Final element (#tail-marker) after 22,000+ nodes was laid out completely without truncation");
+
+    layout_free(&ldoc);
+    dom_doc_free(doc);
+    tb_mem_trim();
+
+    TbMemStats end_ms;
+    tb_mem_stats(&end_ms);
+    ASSERT_TRUE(end_ms.heap_live == 0,
+                "Zero leaked bytes after freeing >22,000-node DOM & layout");
+    ASSERT_TRUE(end_ms.heap_limit == soft_cap,
+                "tb_mem_trim() shrank elastic heap limit back down to initial 2 MB soft cap");
+
+    tb_mem_set_elastic(false, TB_ELASTIC_HEAP_MAX);
+    tb_mem_set_limit(TB_DEFAULT_HEAP_LIMIT);
 }

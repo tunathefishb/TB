@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DOM_MAX_NODES 16384
+#define DOM_MAX_NODES 131072
 
 typedef enum {
     DOM_NODE_DOCUMENT = 0,
@@ -28,7 +28,7 @@ typedef enum {
     TAG_TABLE, TAG_THEAD, TAG_TBODY, TAG_TFOOT, TAG_TR, TAG_TH, TAG_TD,
     TAG_FORM, TAG_INPUT, TAG_BUTTON, TAG_TEXTAREA, TAG_SELECT, TAG_OPTION, TAG_LABEL,
     TAG_HEADER, TAG_NAV, TAG_MAIN, TAG_SECTION, TAG_ARTICLE, TAG_ASIDE, TAG_FOOTER,
-    TAG_DETAILS, TAG_SUMMARY, TAG_FIGURE, TAG_FIGCAPTION, TAG_CENTER,
+    TAG_DETAILS, TAG_SUMMARY, TAG_FIGURE, TAG_FIGCAPTION, TAG_CENTER, TAG_DIALOG,
     TAG_COUNT
 } DomTag;
 
@@ -69,15 +69,16 @@ typedef struct DomNode {
 
     /* Cached layout box geometry (updated by layout_build) */
     int16_t         box_x;
-    int16_t         box_y;
+    int32_t         box_y;
     int16_t         box_w;
-    int16_t         box_h;
+    int32_t         box_h;
 
     /* Live form control state */
     char           *form_value;
     bool            form_value_set;
     bool            form_checked;
     bool            form_checked_set;
+    bool            script_executed;
 
     /* JS Engine Bridge */
     void           *js_wrapper;   /* Cached JsObj* wrapper (1:1 identity) */

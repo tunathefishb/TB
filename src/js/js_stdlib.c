@@ -3019,7 +3019,7 @@ static JsVal fn_url(JsVm *vm, JsVal this_val, int argc, const JsVal *argv, int m
         }
 
         /* Hash */
-        char hash_buf[256] = "";
+        char hash_buf[264] = "";
         if (parsed.fragment[0]) {
             snprintf(hash_buf, sizeof(hash_buf), "#%s", parsed.fragment);
         }

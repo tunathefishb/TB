@@ -9,10 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Hard JS GC heap cap: 2.5 MB (well inside the 7.5 MB total heap & <10 MB VmRSS target) */
+/* JS GC heap thresholds (starts at 256 KB to keep everyday pages <10 MB VmRSS) */
 #define JS_INITIAL_GC_THRESHOLD (256UL * 1024UL)
-#define JS_MAX_HEAP_BYTES       (2560UL * 1024UL)
-#define JS_DEFAULT_STEP_LIMIT   2000000U
+#define JS_MAX_HEAP_BYTES       (8192UL * 1024UL)
+#define JS_DEFAULT_STEP_LIMIT   10000000U
 #define JS_MAX_CALL_DEPTH       128
 #define JS_MAX_TEMP_ROOTS       2048
 
@@ -390,6 +390,7 @@ struct JsVm {
     /* Bound DOM & Browser callbacks */
     DomDocument *doc;
     DomNode     *focused_node;
+    DomNode     *active_edit_node;
     const char  *current_url;
     char         pushed_url[1536];
     const char  *fetch_extra_headers;

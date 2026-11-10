@@ -73,10 +73,11 @@ int main(int argc, char **argv) {
     bool        use_color    = false;
     bool        show_mem     = false;
     bool        insecure_tls = false;
-    int         width        = 92;
-    size_t      heap_limit   = TB_DEFAULT_HEAP_LIMIT;
-    const char *eval_code    = NULL;
-    const char *target_url   = NULL;
+    int         width          = 92;
+    size_t      heap_limit     = TB_DEFAULT_HEAP_LIMIT;
+    bool        custom_mem_cap = false;
+    const char *eval_code      = NULL;
+    const char *target_url     = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -102,7 +103,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--max-mem-mb") == 0 && i + 1 < argc) {
             double mb = atof(argv[++i]);
             if (mb >= 1.0 && mb <= 512.0) {
-                heap_limit = (size_t)(mb * 1024.0 * 1024.0);
+                heap_limit     = (size_t)(mb * 1024.0 * 1024.0);
+                custom_mem_cap = true;
             }
         } else if (a[0] == '-') {
             fprintf(stderr, "tb: unknown option '%s' (try --help)\n", a);
@@ -113,6 +115,9 @@ int main(int argc, char **argv) {
     }
 
     tb_mem_init(heap_limit);
+    if (!custom_mem_cap) {
+        tb_mem_set_elastic(true, TB_ELASTIC_HEAP_MAX);
+    }
 
     if (!target_url) {
         target_url = (eval_code && !dump_mode) ? "about:blank" : "about:home";

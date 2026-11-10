@@ -35,14 +35,17 @@ typedef struct FreeNode {
 static RegionHdr *g_regions         = NULL;
 static BlkHdr    *g_bins[NUM_BINS]  = {0};
 
-static size_t     g_heap_live   = 0;
-static size_t     g_heap_peak   = 0;
-static size_t     g_heap_limit  = TB_DEFAULT_HEAP_LIMIT;
-static size_t     g_alloc_count = 0;
-static size_t     g_oom_count   = 0;
-static TbGcHookFn g_gc_hook     = NULL;
-static void      *g_gc_userdata = NULL;
-static bool       g_in_gc_hook  = false;
+static size_t     g_heap_live       = 0;
+static size_t     g_heap_peak       = 0;
+static size_t     g_heap_limit      = TB_DEFAULT_HEAP_LIMIT;
+static size_t     g_soft_limit      = TB_DEFAULT_HEAP_LIMIT;
+static size_t     g_elastic_max     = TB_ELASTIC_HEAP_MAX;
+static bool       g_elastic_enabled = false;
+static size_t     g_alloc_count     = 0;
+static size_t     g_oom_count       = 0;
+static TbGcHookFn g_gc_hook         = NULL;
+static void      *g_gc_userdata     = NULL;
+static bool       g_in_gc_hook      = false;
 
 static inline size_t align16(size_t n) {
     return (n + 15UL) & ~15UL;
@@ -152,12 +155,22 @@ static BlkHdr *slab_grow(void) {
 void tb_mem_init(size_t hard_limit_bytes) {
     if (hard_limit_bytes > 0) {
         g_heap_limit = hard_limit_bytes;
+        g_soft_limit = hard_limit_bytes;
     }
 }
 
 void tb_mem_set_limit(size_t hard_limit_bytes) {
     if (hard_limit_bytes > 0) {
-        g_heap_limit = hard_limit_bytes;
+        g_heap_limit      = hard_limit_bytes;
+        g_soft_limit      = hard_limit_bytes;
+        g_elastic_enabled = false;
+    }
+}
+
+void tb_mem_set_elastic(bool enabled, size_t max_bytes) {
+    g_elastic_enabled = enabled;
+    if (max_bytes >= g_soft_limit) {
+        g_elastic_max = max_bytes;
     }
 }
 
@@ -191,6 +204,11 @@ void tb_mem_trim(void) {
         }
         reg = next_reg;
     }
+    if (g_elastic_enabled && g_heap_limit > g_soft_limit) {
+        size_t target = g_heap_live + (1024UL * 1024UL);
+        if (target < g_soft_limit) target = g_soft_limit;
+        if (target < g_heap_limit) g_heap_limit = target;
+    }
 }
 
 static bool check_budget_or_gc(size_t needed) {
@@ -203,6 +221,16 @@ static bool check_budget_or_gc(size_t needed) {
             if (needed <= g_heap_limit && g_heap_live + needed <= g_heap_limit) {
                 return true;
             }
+        }
+        if (g_elastic_enabled && needed <= g_elastic_max &&
+            g_heap_live <= g_elastic_max - needed) {
+            size_t req  = g_heap_live + needed;
+            size_t step = 2UL * 1024UL * 1024UL;
+            size_t grow = (req + step - 1UL) & ~(step - 1UL);
+            if (grow > g_elastic_max) grow = g_elastic_max;
+            if (grow < req) grow = req;
+            g_heap_limit = grow;
+            return true;
         }
         g_oom_count++;
         return false;

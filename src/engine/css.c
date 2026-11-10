@@ -105,7 +105,7 @@ bool css_parse_color(const char *str, CssColor *out) {
     if ((len > 4 && tb_strncasecmp(str, "rgb(", 4) == 0) ||
         (len > 5 && tb_strncasecmp(str, "rgba(", 5) == 0)) {
         const char *p = strchr(str, '(') + 1;
-        char *e1 = NULL, *e2 = NULL, *e3 = NULL;
+        char *e1 = NULL, *e2 = NULL, *e3 = NULL, *e4 = NULL;
         int r = (int)strtod(p, &e1);
         if (!e1 || e1 == p) return false;
         while (*e1 && (tb_isspace(*e1) || *e1 == ',')) e1++;
@@ -114,6 +114,15 @@ bool css_parse_color(const char *str, CssColor *out) {
         while (*e2 && (tb_isspace(*e2) || *e2 == ',')) e2++;
         int b = (int)strtod(e2, &e3);
         if (!e3 || e3 == e2) return false;
+        const char *ap = e3;
+        while (*ap && (tb_isspace(*ap) || *ap == ',' || *ap == '/')) ap++;
+        if (*ap && *ap != ')') {
+            double a = strtod(ap, &e4);
+            if (e4 && e4 != ap && a <= 0.0) {
+                out->mode = CSS_COLOR_DEFAULT;
+                return true;
+            }
+        }
         if (r < 0) r = 0; else if (r > 255) r = 255;
         if (g < 0) g = 0; else if (g > 255) g = 255;
         if (b < 0) b = 0; else if (b > 255) b = 255;
@@ -124,7 +133,7 @@ bool css_parse_color(const char *str, CssColor *out) {
     if ((len > 4 && tb_strncasecmp(str, "hsl(", 4) == 0) ||
         (len > 5 && tb_strncasecmp(str, "hsla(", 5) == 0)) {
         const char *p = strchr(str, '(') + 1;
-        char *e1 = NULL, *e2 = NULL, *e3 = NULL;
+        char *e1 = NULL, *e2 = NULL, *e3 = NULL, *e4 = NULL;
         double h = strtod(p, &e1);
         if (!e1 || e1 == p) return false;
         if (tb_strncasecmp(e1, "deg", 3) == 0) e1 += 3;
@@ -135,6 +144,16 @@ bool css_parse_color(const char *str, CssColor *out) {
         while (*e2 && (tb_isspace(*e2) || *e2 == ',')) e2++;
         double l = strtod(e2, &e3);
         if (!e3 || e3 == e2) return false;
+        if (*e3 == '%') e3++;
+        const char *ap = e3;
+        while (*ap && (tb_isspace(*ap) || *ap == ',' || *ap == '/')) ap++;
+        if (*ap && *ap != ')') {
+            double a = strtod(ap, &e4);
+            if (e4 && e4 != ap && a <= 0.0) {
+                out->mode = CSS_COLOR_DEFAULT;
+                return true;
+            }
+        }
         uint8_t r, g, b;
         hsl_to_rgb(h, s, l, &r, &g, &b);
         *out = css_rgb(r, g, b);
@@ -251,7 +270,15 @@ typedef enum {
     CSS_BIT_PADDING_RIGHT,
     CSS_BIT_WIDTH,
     CSS_BIT_JUSTIFY,
-    CSS_BIT_GAP
+    CSS_BIT_GAP,
+    CSS_BIT_VISIBILITY,
+    CSS_BIT_OVERFLOW,
+    CSS_BIT_MAX_HEIGHT,
+    CSS_BIT_HEIGHT,
+    CSS_BIT_OPACITY,
+    CSS_BIT_POSITION,
+    CSS_BIT_CLIP,
+    CSS_BIT_FONT_SIZE
 } CssPropBit;
 
 static bool check_and_mark_important(CssStyle *st, uint32_t mask, bool imp) {
@@ -403,8 +430,13 @@ void css_apply_decl_ex(CssStyle *st, const char *prop, const char *val, bool imp
         st->padding_right = (int8_t)parse_css_space_unit(vclean, true);
     } else if (tb_strcasecmp(prop, "width") == 0 || tb_strcasecmp(prop, "max-width") == 0) {
         if (!check_and_mark_important(st, 1u << CSS_BIT_WIDTH, important)) return;
+        bool is_width = (tb_strcasecmp(prop, "width") == 0);
         char *endp = NULL;
         double num = strtod(vclean, &endp);
+        if (is_width) {
+            st->tiny_w = (endp != vclean && num >= 0.0 && num <= 1.0 &&
+                          (*endp == '\0' || tb_strncasecmp(endp, "px", 2) == 0)) ? 1 : 0;
+        }
         if (endp != vclean && num > 0) {
             if (*endp == '%') {
                 int pct = (int)num;
@@ -417,7 +449,86 @@ void css_apply_decl_ex(CssStyle *st, const char *prop, const char *val, bool imp
                 int cols = (int)num;
                 st->width_cols = (int16_t)(cols > 500 ? 500 : cols);
             }
+        } else if (tb_strcasecmp(vclean, "auto") == 0 || tb_strcasecmp(vclean, "none") == 0) {
+            st->width_cols = 0;
         }
+    } else if (tb_strcasecmp(prop, "height") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_HEIGHT, important)) return;
+        char *endp = NULL;
+        double num = strtod(vclean, &endp);
+        if (endp != vclean) {
+            st->zero_height = (num == 0.0) ? 1 : 0;
+            st->tiny_h = (num >= 0.0 && num <= 1.0 &&
+                          (*endp == '\0' || tb_strncasecmp(endp, "px", 2) == 0)) ? 1 : 0;
+        } else {
+            st->zero_height = 0;
+            st->tiny_h      = 0;
+        }
+    } else if (tb_strcasecmp(prop, "max-height") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_MAX_HEIGHT, important)) return;
+        char *endp = NULL;
+        double num = strtod(vclean, &endp);
+        st->zero_height = (endp != vclean && num == 0.0) ? 1 : 0;
+    } else if (tb_strcasecmp(prop, "visibility") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_VISIBILITY, important)) return;
+        if (tb_strcasecmp(vclean, "hidden") == 0 || tb_strcasecmp(vclean, "collapse") == 0) {
+            st->visibility_hidden = 1;
+        } else if (tb_strcasecmp(vclean, "visible") == 0 || tb_strcasecmp(vclean, "initial") == 0) {
+            st->visibility_hidden = 0;
+        }
+    } else if (tb_strcasecmp(prop, "overflow") == 0 || tb_strcasecmp(prop, "overflow-y") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_OVERFLOW, important)) return;
+        char tmp[128];
+        snprintf(tmp, sizeof(tmp), "%s", vclean);
+        char *save = NULL;
+        char *t1 = strtok_r(tmp, " \t", &save);
+        char *t2 = (t1 && tb_strcasecmp(prop, "overflow") == 0) ? strtok_r(NULL, " \t", &save) : NULL;
+        const char *ytok = t2 ? t2 : t1;
+        if (ytok) {
+            st->overflow_hidden = (tb_strcasecmp(ytok, "hidden") == 0 ||
+                                   tb_strcasecmp(ytok, "clip") == 0) ? 1 : 0;
+        }
+    } else if (tb_strcasecmp(prop, "opacity") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_OPACITY, important)) return;
+        char *endp = NULL;
+        double num = strtod(vclean, &endp);
+        if (endp != vclean) {
+            st->opacity_zero = (num <= 0.0) ? 1 : 0;
+        }
+    } else if (tb_strcasecmp(prop, "position") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_POSITION, important)) return;
+        if (tb_strcasecmp(vclean, "absolute") == 0) st->position = 1;
+        else if (tb_strcasecmp(vclean, "fixed") == 0) st->position = 2;
+        else st->position = 0;
+    } else if (tb_strcasecmp(prop, "clip") == 0 || tb_strcasecmp(prop, "clip-path") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_CLIP, important)) return;
+        if (tb_strncasecmp(vclean, "rect(", 5) == 0) {
+            const char *rp = vclean + 5;
+            bool all_tiny = true;
+            int count = 0;
+            while (*rp && *rp != ')') {
+                while (*rp && (tb_isspace(*rp) || *rp == ',')) rp++;
+                if (!*rp || *rp == ')') break;
+                char *ep = NULL;
+                double v = strtod(rp, &ep);
+                if (ep == rp) { all_tiny = false; break; }
+                if (v < 0.0 || v > 1.0) all_tiny = false;
+                while (*ep && !tb_isspace(*ep) && *ep != ',' && *ep != ')') ep++;
+                rp = ep;
+                count++;
+            }
+            st->sr_clipped = (count >= 4 && all_tiny) ? 1 : 0;
+        } else if (strstr(vclean, "inset(50%") || strstr(vclean, "inset(100%") ||
+                   strstr(vclean, "circle(0")) {
+            st->sr_clipped = 1;
+        } else if (tb_strcasecmp(vclean, "auto") == 0 || tb_strcasecmp(vclean, "none") == 0) {
+            st->sr_clipped = 0;
+        }
+    } else if (tb_strcasecmp(prop, "font-size") == 0) {
+        if (!check_and_mark_important(st, 1u << CSS_BIT_FONT_SIZE, important)) return;
+        char *endp = NULL;
+        double num = strtod(vclean, &endp);
+        st->font_zero = (endp != vclean && num == 0.0) ? 1 : 0;
     } else if (tb_strcasecmp(prop, "justify-content") == 0) {
         if (!check_and_mark_important(st, 1u << CSS_BIT_JUSTIFY, important)) return;
         if (tb_strcasecmp(vclean, "center") == 0) st->justify_content = CSS_JUSTIFY_CENTER;
@@ -625,11 +736,24 @@ static char *strip_css_comments(const char *css) {
     char *out  = (char *)tb_malloc(len + 1);
     if (!out) return NULL;
     size_t r = 0, w = 0;
+    char quote = 0;
     while (r < len) {
-        if (r + 1 < len && css[r] == '/' && css[r + 1] == '*') {
+        if (quote) {
+            if (css[r] == '\\' && r + 1 < len) {
+                out[w++] = css[r++];
+                out[w++] = css[r++];
+                continue;
+            }
+            if (css[r] == quote) quote = 0;
+            out[w++] = css[r++];
+        } else if (css[r] == '"' || css[r] == '\'') {
+            quote = css[r];
+            out[w++] = css[r++];
+        } else if (r + 1 < len && css[r] == '/' && css[r + 1] == '*') {
             r += 2;
             while (r + 1 < len && !(css[r] == '*' && css[r + 1] == '/')) r++;
-            r += 2;
+            if (r + 1 < len) r += 2;
+            else r = len;
             out[w++] = ' ';
         } else {
             out[w++] = css[r++];
@@ -637,6 +761,33 @@ static char *strip_css_comments(const char *css) {
     }
     out[w] = '\0';
     return out;
+}
+
+/* Find target char outside quotes and (optionally) outside (...) */
+static const char *find_css_delim(const char *s, const char *end, char target, bool skip_parens) {
+    char quote = 0;
+    int parens = 0;
+    for (const char *p = s; end ? (p < end) : (*p != '\0'); p++) {
+        if (quote) {
+            if (*p == '\\' && (end ? (p + 1 < end) : (p[1] != '\0'))) {
+                p++;
+                continue;
+            }
+            if (*p == quote) quote = 0;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            quote = *p;
+            continue;
+        }
+        if (skip_parens) {
+            if (*p == '(') { parens++; continue; }
+            if (*p == ')' && parens > 0) { parens--; continue; }
+            if (parens > 0) continue;
+        }
+        if (*p == target) return p;
+    }
+    return NULL;
 }
 
 static bool parse_media_condition(const char *cond, size_t len,
@@ -700,12 +851,12 @@ static void stylesheet_parse_internal(CssStylesheet *ss, const char *css_text,
     if (!clean) return;
 
     const char *p = clean;
-    while (*p && ss->rule_count < 2048) {
+    while (*p && ss->rule_count < 16384) {
         while (*p && tb_isspace(*p)) p++;
         if (!*p) break;
         if (*p == '@') {
-            const char *brace = strchr(p, '{');
-            const char *semi  = strchr(p, ';');
+            const char *brace = find_css_delim(p, NULL, '{', true);
+            const char *semi  = find_css_delim(p, NULL, ';', true);
             if (semi && (!brace || semi < brace)) {
                 p = semi + 1;
                 continue;
@@ -719,11 +870,20 @@ static void stylesheet_parse_internal(CssStylesheet *ss, const char *css_text,
                 media_ok = parse_media_condition(p + 6, (size_t)(brace - (p + 6)), &m_min, &m_max, &m_sch);
             }
             int depth = 1;
+            char quote = 0;
             const char *inner_start = brace + 1;
             const char *q = inner_start;
             while (*q && depth > 0) {
-                if (*q == '{') depth++;
-                else if (*q == '}') depth--;
+                if (quote) {
+                    if (*q == '\\' && q[1]) { q += 2; continue; }
+                    if (*q == quote) quote = 0;
+                } else if (*q == '"' || *q == '\'') {
+                    quote = *q;
+                } else if (*q == '{') {
+                    depth++;
+                } else if (*q == '}') {
+                    depth--;
+                }
                 q++;
             }
             if (is_media && media_ok && q > inner_start + 1) {
@@ -737,9 +897,9 @@ static void stylesheet_parse_internal(CssStylesheet *ss, const char *css_text,
             continue;
         }
 
-        const char *lbrace = strchr(p, '{');
+        const char *lbrace = find_css_delim(p, NULL, '{', true);
         if (!lbrace) break;
-        const char *rbrace = strchr(lbrace + 1, '}');
+        const char *rbrace = find_css_delim(lbrace + 1, NULL, '}', true);
         if (!rbrace) break;
 
         /* Parse declaration block once into arena */
@@ -749,13 +909,13 @@ static void stylesheet_parse_internal(CssStylesheet *ss, const char *css_text,
         while (dp < rbrace) {
             while (dp < rbrace && (tb_isspace(*dp) || *dp == ';')) dp++;
             if (dp >= rbrace) break;
-            const char *colon = memchr(dp, ':', (size_t)(rbrace - dp));
+            const char *colon = find_css_delim(dp, rbrace, ':', true);
             if (!colon) break;
             size_t plen = (size_t)(colon - dp);
             while (plen > 0 && tb_isspace(dp[plen - 1])) plen--;
             const char *vs = colon + 1;
             while (vs < rbrace && tb_isspace(*vs)) vs++;
-            const char *semi = memchr(vs, ';', (size_t)(rbrace - vs));
+            const char *semi = find_css_delim(vs, rbrace, ';', true);
             const char *ve = semi ? semi : rbrace;
             size_t vlen = (size_t)(ve - vs);
             while (vlen > 0 && tb_isspace(vs[vlen - 1])) vlen--;
@@ -837,15 +997,17 @@ static void init_ua_defaults(DomNode *node, const CssStyle *parent_st) {
 
     /* Inherited properties from parent */
     if (parent_st) {
-        st->fg             = parent_st->fg;
-        st->fg_set         = parent_st->fg_set;
-        st->bold           = parent_st->bold;
-        st->italic         = parent_st->italic;
-        st->underline      = parent_st->underline;
-        st->strike         = parent_st->strike;
-        st->pre            = parent_st->pre;
-        st->text_align     = parent_st->text_align;
-        st->text_transform = parent_st->text_transform;
+        st->fg                = parent_st->fg;
+        st->fg_set            = parent_st->fg_set;
+        st->bold              = parent_st->bold;
+        st->italic            = parent_st->italic;
+        st->underline         = parent_st->underline;
+        st->strike            = parent_st->strike;
+        st->pre               = parent_st->pre;
+        st->visibility_hidden = parent_st->visibility_hidden;
+        st->font_zero         = parent_st->font_zero;
+        st->text_align        = parent_st->text_align;
+        st->text_transform    = parent_st->text_transform;
     }
 
     st->display = CSS_DISP_INLINE;
@@ -864,6 +1026,15 @@ static void init_ua_defaults(DomNode *node, const CssStyle *parent_st) {
         case TAG_CENTER:
             st->display    = CSS_DISP_BLOCK;
             st->text_align = CSS_ALIGN_CENTER;
+            break;
+        case TAG_DIALOG:
+            st->display       = dom_has_attr(node, "open") ? CSS_DISP_BLOCK : CSS_DISP_NONE;
+            st->border        = 1;
+            st->border_color  = css_rgb(100, 116, 139);
+            st->padding_left  = 1;
+            st->padding_right = 1;
+            st->margin_top    = 1;
+            st->margin_bottom = 1;
             break;
         case TAG_DD:
             st->display     = CSS_DISP_BLOCK;
@@ -1027,13 +1198,18 @@ static void compute_node_rec(DomNode *node, const CssStyle *parent_st,
 
     const char *inl = dom_get_attr(node, "style");
 
-    if (ss && ss->rules_head && node->style.display != CSS_DISP_NONE) {
-        MatchedRule matches[128];
+    bool non_styled_tag = (node->tag == TAG_HEAD || node->tag == TAG_TITLE ||
+                           node->tag == TAG_META || node->tag == TAG_LINK ||
+                           node->tag == TAG_STYLE || node->tag == TAG_SCRIPT ||
+                           node->tag == TAG_NOSCRIPT);
+
+    if (ss && ss->rules_head && !non_styled_tag) {
+        MatchedRule matches[256];
         size_t mcount = 0;
         for (const CssRule *r = ss->rules_head; r; r = r->next) {
             if (!rule_media_matches(r, viewport_px)) continue;
             if (dom_matches_selector(node, r->selector)) {
-                if (mcount < 128) matches[mcount++].rule = r;
+                if (mcount < 256) matches[mcount++].rule = r;
             }
         }
         if (mcount > 1) {

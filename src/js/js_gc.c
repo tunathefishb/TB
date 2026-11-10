@@ -718,6 +718,13 @@ bool js_has_prop_str(JsVm *vm, JsVal target, JsStr *key) {
             if (map_find_own((JsMapObj *)f->props_obj, key, NULL)) return true;
         }
         o = f->proto;
+    } else if (o->obj_type == OBJ_NATIVE_FN) {
+        JsNativeFnObj *nf = (JsNativeFnObj *)o;
+        if (strcmp(key->data, "name") == 0) return true;
+        if (nf->props_obj && nf->props_obj->obj_type == OBJ_OBJECT) {
+            if (map_find_own((JsMapObj *)nf->props_obj, key, NULL)) return true;
+        }
+        o = nf->proto;
     }
     int guard = 0;
     while (o && o->obj_type == OBJ_OBJECT && guard++ < 16) {

@@ -25,7 +25,8 @@ static const char *TAG_NAMES[TAG_COUNT] = {
     [TAG_HEADER] = "header", [TAG_NAV] = "nav", [TAG_MAIN] = "main",
     [TAG_SECTION] = "section", [TAG_ARTICLE] = "article", [TAG_ASIDE] = "aside",
     [TAG_FOOTER] = "footer", [TAG_DETAILS] = "details", [TAG_SUMMARY] = "summary",
-    [TAG_FIGURE] = "figure", [TAG_FIGCAPTION] = "figcaption", [TAG_CENTER] = "center"
+    [TAG_FIGURE] = "figure", [TAG_FIGCAPTION] = "figcaption", [TAG_CENTER] = "center",
+    [TAG_DIALOG] = "dialog"
 };
 
 DomTag dom_tag_from_name(const char *name, size_t len) {
@@ -81,7 +82,7 @@ static bool is_p_closing_block(DomTag tag) {
         case TAG_PRE: case TAG_BLOCKQUOTE: case TAG_TABLE: case TAG_HR:
         case TAG_FORM: case TAG_HEADER: case TAG_NAV: case TAG_MAIN:
         case TAG_SECTION: case TAG_ARTICLE: case TAG_ASIDE: case TAG_FOOTER:
-        case TAG_DETAILS: case TAG_DL:
+        case TAG_DETAILS: case TAG_DL: case TAG_DIALOG:
             return true;
         default:
             return false;
@@ -553,6 +554,7 @@ char *dom_get_text_content(const DomNode *node) {
 static void collect_inner_text_rec(const DomNode *n, TbBuf *b) {
     if (!n) return;
     if (n->type == DOM_NODE_TEXT) {
+        if (n->parent && n->parent->style.visibility_hidden) return;
         if (n->text) tb_buf_append_cstr(b, n->text);
         return;
     }
@@ -560,7 +562,10 @@ static void collect_inner_text_rec(const DomNode *n, TbBuf *b) {
     if (n->type == DOM_NODE_ELEMENT) {
         if (n->tag == TAG_SCRIPT || n->tag == TAG_STYLE ||
             n->tag == TAG_NOSCRIPT || n->tag == TAG_HEAD ||
-            n->style.display == CSS_DISP_NONE || dom_has_attr(n, "hidden")) {
+            (n->tag == TAG_DIALOG && !dom_has_attr(n, "open") && n->style.display == 0) ||
+            n->style.display == CSS_DISP_NONE ||
+            (n->style.zero_height && n->style.overflow_hidden) ||
+            dom_has_attr(n, "hidden")) {
             return;
         }
     }
@@ -1041,6 +1046,19 @@ bool dom_class_toggle(DomNode *node, const char *cls, int force) {
     return should_have;
 }
 
+static void find_default_select_opt_rec(const DomNode *cur, const DomNode **first_opt,
+                                        const DomNode **selected) {
+    for (const DomNode *ch = cur ? cur->first_child : NULL; ch; ch = ch->next_sibling) {
+        if (ch->type != DOM_NODE_ELEMENT) continue;
+        if (ch->tag == TAG_OPTION) {
+            if (!*first_opt) *first_opt = ch;
+            if (!*selected && dom_has_attr(ch, "selected")) *selected = ch;
+        } else {
+            find_default_select_opt_rec(ch, first_opt, selected);
+        }
+    }
+}
+
 /* Form control state helpers */
 const char *dom_input_get_value(DomNode *node) {
     if (!node) return "";
@@ -1050,12 +1068,7 @@ const char *dom_input_get_value(DomNode *node) {
         } else if (node->tag == TAG_SELECT) {
             const DomNode *selected = NULL;
             const DomNode *first_opt = NULL;
-            for (const DomNode *ch = node->first_child; ch; ch = ch->next_sibling) {
-                if (ch->tag == TAG_OPTION) {
-                    if (!first_opt) first_opt = ch;
-                    if (dom_has_attr(ch, "selected")) { selected = ch; break; }
-                }
-            }
+            find_default_select_opt_rec(node, &first_opt, &selected);
             const DomNode *pick = selected ? selected : first_opt;
             if (pick) {
                 const char *v = dom_get_attr(pick, "value");

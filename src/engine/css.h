@@ -65,6 +65,15 @@ typedef struct {
     uint8_t    pre : 1;
     uint8_t    fg_set : 1;
     uint8_t    bg_set : 1;
+    uint8_t    visibility_hidden : 1;
+    uint8_t    overflow_hidden : 1;
+    uint8_t    zero_height : 1;
+    uint8_t    opacity_zero : 1;
+    uint8_t    sr_clipped : 1;
+    uint8_t    tiny_w : 1;
+    uint8_t    tiny_h : 1;
+    uint8_t    font_zero : 1;
+    uint8_t    position;        /* 0=static/relative, 1=absolute, 2=fixed */
     uint8_t    text_align;      /* CssTextAlign */
     uint8_t    text_transform;  /* CssTextTransform */
     uint8_t    justify_content; /* CssJustifyContent */
@@ -74,6 +83,11 @@ typedef struct {
     int16_t    width_cols;      /* 0=auto, >0=cols, <0=-percent */
     uint32_t   important_mask;
 } CssStyle;
+
+static inline bool css_style_is_sr_hidden(const CssStyle *st) {
+    return st && (st->sr_clipped || st->font_zero ||
+                  (st->overflow_hidden && st->tiny_w && st->tiny_h));
+}
 
 typedef struct CssDecl {
     const char     *prop;

@@ -71,12 +71,15 @@ typedef enum {
     TB_EDIT_NONE      = 0,
     TB_EDIT_LEFT      = 1,
     TB_EDIT_RIGHT     = 2,
+    TB_EDIT_UP        = 3,
+    TB_EDIT_DOWN      = 4,
     TB_EDIT_BACKSPACE = 8,
     TB_EDIT_ENTER     = 13,
     TB_EDIT_DELETE    = 127
 } TbEditKey;
 
 void tb_browser_activate_hit(TbBrowser *b, int hit_idx);
+void tb_browser_select_set_option(TbBrowser *b, DomNode *select_node, DomNode *option_node);
 void tb_browser_edit_key(TbBrowser *b, uint32_t cp, int special_key /* TbEditKey */);
 void tb_browser_stop_editing(TbBrowser *b);
 bool tb_browser_eval_repl(TbBrowser *b, const char *js_code);

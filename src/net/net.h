@@ -5,14 +5,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TB_MAX_BODY_BYTES (2UL * 1024UL * 1024UL) /* 2 MB max single response payload */
+#define TB_MAX_BODY_BYTES (8UL * 1024UL * 1024UL) /* 8 MB max single response payload */
 
 typedef struct {
     char scheme[16];
     char host[256];
     int  port;
     char path[1024];
-    char fragment[128];
+    char fragment[256];
 } TbUrl;
 
 typedef struct {

@@ -191,7 +191,7 @@ static void collapse_dot_segments(char *path) {
     int   nseg = 0;
 
     /* Preserve query string intact */
-    char query[512] = "";
+    char query[1024] = "";
     char *q = strchr(path, '?');
     if (q) {
         snprintf(query, sizeof(query), "%s", q);

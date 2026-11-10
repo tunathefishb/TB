@@ -66,7 +66,7 @@ static void send_str(int fd, const char *s) {
 }
 
 static void serve_loopback_http(int listen_fd) {
-    for (int req_no = 0; req_no < 5; req_no++) {
+    for (int req_no = 0; req_no < 7; req_no++) {
         int cfd = accept(listen_fd, NULL, NULL);
         if (cfd < 0) break;
         char req[4096];
@@ -110,6 +110,14 @@ static void serve_loopback_http(int listen_fd) {
                      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                      strlen(json), json);
+            send_str(cfd, hdr);
+        } else if (strncmp(req, "GET /jsonp.js", 13) == 0) {
+            const char *js = "window._jsonpCallback && window._jsonpCallback(['Alpha', 'Beta']);";
+            char hdr[256];
+            snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     strlen(js), js);
             send_str(cfd, hdr);
         } else if (strncmp(req, "POST /submit ", 13) == 0) {
             const char *body = strstr(req, "\r\n\r\n");
@@ -172,6 +180,29 @@ void test_http_end_to_end(void) {
     ASSERT_TRUE(rendered.data && strstr(rendered.data, "TinyJS:true") != NULL,
                 "JS fetch('/api/data.json').then(r => r.json()) updated DOM");
     tb_buf_free(&rendered);
+
+    /* Test XMLHttpRequest + dynamic JSONP <script> execution over live HTTP */
+    ASSERT_TRUE(tb_browser_eval_repl(&b,
+        "window._xhrResult = '';"
+        "const xhr = new XMLHttpRequest();"
+        "xhr.responseType = 'json';"
+        "xhr.onload = function() { window._xhrResult = xhr.status + ':' + xhr.response.engine; };"
+        "xhr.open('GET', '/api/data.json');"
+        "xhr.send();"
+        "window._jsonpItems = '';"
+        "window._jsonpCallback = function(arr) { window._jsonpItems = arr.join('|'); };"
+        "const dynScript = document.createElement('script');"
+        "dynScript.src = '/jsonp.js?cb=_jsonpCallback';"
+        "document.head.appendChild(dynScript);"),
+        "Execute XMLHttpRequest + dynamic JSONP <script> insertion");
+    JsVal net_js_res = js_undefined();
+    ASSERT_TRUE(js_eval(b.vm, "window._xhrResult + '#' + window._jsonpItems", 44, &net_js_res) &&
+                net_js_res.type == JS_OBJECT && net_js_res.u.obj->obj_type == OBJ_STRING,
+                "Read XMLHttpRequest + JSONP results");
+    if (net_js_res.type == JS_OBJECT && net_js_res.u.obj->obj_type == OBJ_STRING) {
+        ASSERT_STR_EQ(((JsStr *)net_js_res.u.obj)->data, "200:TinyJS#Alpha|Beta",
+                      "XMLHttpRequest JSON response + dynamic <script src> JSONP round-trip");
+    }
 
     /* Submit POST <form> via button HitBox */
     DomNode *sub_btn = dom_get_element_by_id(b.doc->root, "sub");

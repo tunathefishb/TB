@@ -35,6 +35,7 @@ void test_regex_tb_subsystem(void);
 /* test_engine.c */
 void test_dom_and_css(void);
 void test_browser_lifecycle(void);
+void test_elastic_large_dom(void);
 
 /* test_js.c */
 void test_js_engine(void);

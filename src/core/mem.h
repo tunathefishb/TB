@@ -5,8 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Default hard heap budget: 7.5 MB (keeps total OS VmRSS strictly < 10 MB) */
+/* Default soft heap budget: 7.5 MB (keeps normal pages strictly < 10 MB VmRSS) */
 #define TB_DEFAULT_HEAP_LIMIT (7680UL * 1024UL)
+#define TB_ELASTIC_HEAP_MAX   (64UL * 1024UL * 1024UL)
 
 typedef void (*TbGcHookFn)(void *userdata);
 
@@ -24,6 +25,7 @@ typedef struct {
 
 void  tb_mem_init(size_t hard_limit_bytes);
 void  tb_mem_set_limit(size_t hard_limit_bytes);
+void  tb_mem_set_elastic(bool enabled, size_t max_bytes);
 void  tb_mem_set_gc_hook(TbGcHookFn fn, void *userdata);
 void  tb_mem_trim(void);
 void  tb_mem_stats(TbMemStats *out);
